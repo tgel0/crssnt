@@ -155,6 +155,11 @@ async function handleSheetRequest(
        const requestedName = Array.isArray(sheetNames) ? sheetNames.join(', ') : (sheetNames || 'default');
        message = `Sheet named "${requestedName}" not found or invalid range.`;
        errorCacheSeconds = 3600; // 1 hour negative cache for invalid sheet names
+    } else if (err.code === 429 || err.status === 429 || (err.message && err.message.includes('Quota exceeded'))) {
+       statusCode = 429;
+       message = 'Rate limit exceeded when fetching spreadsheet data. Please retry shortly.';
+       errorCacheSeconds = 30;
+       response.set('Retry-After', '30');
     }
 
     if (errorCacheSeconds > 0) {
@@ -310,7 +315,7 @@ exports.previewFunctionV2 = onRequest(
 );
 
 exports.sheetToRSS = onRequest(
-  { cors: true, secrets: ["SHEETS_API_KEY", "BLOCKED_SHEET_IDS"], cpu: 1, concurrency: 15 },
+  { cors: true, secrets: ["SHEETS_API_KEY", "BLOCKED_SHEET_IDS"], cpu: 1, concurrency: 6 },
   (request, response) => handleSheetRequest(request, response, 'rss', 50, 500)
 );
 
