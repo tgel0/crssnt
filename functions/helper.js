@@ -427,16 +427,22 @@ function normalizeParsedFeed($, sourceUrl, itemLimit = Infinity, charLimit = Inf
 async function processMultipleUrls(sourceUrls, requestUrl, itemLimit = 50, charLimit = 500, groupByFeed = false, sinceTimestamp = null) {
     let allItems = [];
     const allFeedMetadata = []; 
+    const failedSources = [];
     let anyIndividualFeedWasItemLimited = false; 
     let anyIndividualFeedWasCharLimited = false; 
 
-    for (const sourceUrl of sourceUrls) {
-        try {
+    const settledResults = await Promise.allSettled(
+        sourceUrls.map(async (sourceUrl) => {
             const xmlString = await fetchUrlContent(sourceUrl);
             const $ = parseXmlFeedWithCheerio(xmlString);
-            
-            const individualFeedData = normalizeParsedFeed($, sourceUrl, itemLimit, charLimit); 
+            return normalizeParsedFeed($, sourceUrl, itemLimit, charLimit);
+        })
+    );
 
+    settledResults.forEach((result, index) => {
+        const sourceUrl = sourceUrls[index];
+        if (result.status === 'fulfilled') {
+            const individualFeedData = result.value;
             if (individualFeedData && individualFeedData.items && individualFeedData.metadata.sourceType !== 'unknown') {
                 allItems = allItems.concat(individualFeedData.items);
                 allFeedMetadata.push(individualFeedData.metadata);
@@ -448,11 +454,16 @@ async function processMultipleUrls(sourceUrls, requestUrl, itemLimit = 50, charL
                 }
             } else if (individualFeedData && individualFeedData.metadata.sourceType === 'unknown') {
                 console.warn(`Skipping unknown feed type from ${sourceUrl}: ${individualFeedData.metadata.title}`);
+                failedSources.push({ url: sourceUrl, error: `Unknown feed type: ${individualFeedData.metadata.title}` });
+            } else {
+                failedSources.push({ url: sourceUrl, error: 'Empty or invalid feed data' });
             }
-        } catch (error) {
-            console.warn(`Failed to process URL ${sourceUrl}: ${error.message}. Skipping this source.`);
+        } else {
+            const errorMessage = result.reason instanceof Error ? result.reason.message : String(result.reason);
+            console.warn(`Failed to process URL ${sourceUrl}: ${errorMessage}. Skipping this source.`);
+            failedSources.push({ url: sourceUrl, error: errorMessage });
         }
-    }
+    });
 
     if (allItems.length === 0) { 
         throw new Error('No valid feed items could be fetched or processed from the provided URLs.');
@@ -520,7 +531,8 @@ async function processMultipleUrls(sourceUrls, requestUrl, itemLimit = 50, charL
             itemCountLimited: anyIndividualFeedWasItemLimited, 
             itemCharLimited: anyIndividualFeedWasCharLimited, 
             language: firstValidMetadata.language || 'en',
-            groupByFeed: groupByFeed && sourceUrls.length > 1 
+            groupByFeed: groupByFeed && sourceUrls.length > 1,
+            failedSources: failedSources
         },
         items: finalLimitedItems 
     };

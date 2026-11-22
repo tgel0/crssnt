@@ -431,6 +431,68 @@ describe('processMultipleUrls (Helper Function - URL Aggregation & itemLimit per
         // lastBuildDate should be the newest of the filtered items
         expect(feedData.metadata.lastBuildDate.toISOString()).toBe(parseISO('2025-04-07T12:00:00Z').toISOString());
     });
+
+    it('should fetch URLs concurrently while preserving source ordering when groupByFeed is true', async () => {
+        let resolveAlpha, resolveBeta;
+        const alphaPromise = new Promise((resolve) => { resolveAlpha = resolve; });
+        const betaPromise = new Promise((resolve) => { resolveBeta = resolve; });
+
+        global.fetch = jest.fn((url) => {
+            if (url === 'https://alpha.example.com/rss.xml') return alphaPromise;
+            if (url === 'https://beta.example.com/atom.xml') return betaPromise;
+            return Promise.resolve({ ok: false, status: 404 });
+        });
+
+        const sourceUrls = ['https://alpha.example.com/rss.xml', 'https://beta.example.com/atom.xml'];
+        const feedPromise = processMultipleUrls(sourceUrls, mockRequestUrl, 1, 500, true);
+
+        // Both fetches should be initiated immediately in parallel before either resolves
+        expect(global.fetch).toHaveBeenCalledTimes(2);
+        expect(global.fetch).toHaveBeenCalledWith('https://alpha.example.com/rss.xml', expect.any(Object));
+        expect(global.fetch).toHaveBeenCalledWith('https://beta.example.com/atom.xml', expect.any(Object));
+
+        // Resolve Beta before Alpha (out of original order)
+        resolveBeta({ ok: true, text: async () => mockAtomXmlFeed2 });
+        await Promise.resolve();
+        resolveAlpha({ ok: true, text: async () => mockRssXmlFeed1 });
+
+        const feedData = await feedPromise;
+        expect(feedData.items).toHaveLength(2);
+        // Must still preserve Alpha first, Beta second
+        expect(feedData.items[0].title).toBe('Alpha Item 3 (Newest)');
+        expect(feedData.items[1].title).toBe('Beta Item 1 (Newest)');
+        expect(feedData.metadata.failedSources).toEqual([]);
+    });
+
+    it('should handle partial failures gracefully and expose failedSources on metadata', async () => {
+        const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+
+        global.fetch = jest.fn((url) => {
+            if (url === 'https://alpha.example.com/rss.xml') return Promise.resolve({ ok: true, text: async () => mockRssXmlFeed1 });
+            if (url === 'https://broken.example.com/404.xml') return Promise.resolve({ ok: false, status: 404, statusText: 'Not Found' });
+            if (url === 'https://network-error.example.com/feed.xml') return Promise.reject(new Error('Network failure'));
+            return Promise.resolve({ ok: false, status: 500, statusText: 'Internal Server Error' });
+        });
+
+        const sourceUrls = [
+            'https://alpha.example.com/rss.xml',
+            'https://broken.example.com/404.xml',
+            'https://network-error.example.com/feed.xml'
+        ];
+        const feedData = await processMultipleUrls(sourceUrls, mockRequestUrl, 2, 500, false);
+
+        expect(feedData.items).toHaveLength(2);
+        expect(feedData.metadata.failedSources).toHaveLength(2);
+        expect(feedData.metadata.failedSources[0].url).toBe('https://broken.example.com/404.xml');
+        expect(feedData.metadata.failedSources[0].error).toContain('404');
+        expect(feedData.metadata.failedSources[1]).toEqual({
+            url: 'https://network-error.example.com/feed.xml',
+            error: 'Network failure'
+        });
+        expect(warnSpy).toHaveBeenCalledTimes(2);
+
+        warnSpy.mockRestore();
+    });
 });
 
 // --- Tests for Output Generators with Grouping and LLM Compact Mode ---
