@@ -1,6 +1,6 @@
 # Privacy Policy for crssnt
 
-**Last Updated:** May 2025
+**Last Updated:** December 2026
 
 Thank you for using `crssnt`! This Privacy Policy explains how `crssnt` handles information when you use the service.
 
@@ -9,7 +9,7 @@ Thank you for using `crssnt`! This Privacy Policy explains how `crssnt` handles 
 `crssnt` is designed to be a stateless service for generating and converting feeds.
 
 *   **URLs Provided by You:** When you use `crssnt` to generate a feed from a Google Sheet or convert an existing feed, you provide a URL. `crssnt` fetches data from this URL to perform the requested operation.
-    *   **Google Sheets:** If you provide a URL for a Google Sheet, `crssnt` accesses the CSV data published to the web from that sheet. `crssnt` only accesses data that you have explicitly made public via Google's "Publish to web" feature.
+    *   **Google Sheets:** If you provide an ID for a Google Sheet, `crssnt` accesses the spreadsheet data via the Google Sheets API v4. `crssnt` only accesses spreadsheets that you have made publicly readable (e.g., "Anyone with the link can view").
     *   **External Feeds:** If you provide a URL for an existing RSS, Atom, or JSON feed, `crssnt` fetches the content from that URL.
 *   **Query Parameters:** `crssnt` uses query parameters you provide (e.g., for mapping columns in a Google Sheet or specifying output format) to customize the feed generation or conversion process.
 
@@ -19,6 +19,7 @@ Thank you for using `crssnt`! This Privacy Policy explains how `crssnt` handles 
 
 *   The data is fetched, processed in memory, and then sent back to you as the resulting feed.
 *   No part of the Google Sheet data or external feed content is saved to a database or permanent storage by `crssnt` itself.
+*   Standard HTTP edge caching (e.g., via Firebase Hosting / Cloudflare with short TTLs) may temporarily cache generated responses for performance and rate-limit protection.
 
 ## Logging
 
