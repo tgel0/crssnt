@@ -872,9 +872,56 @@ function generateBlockedFeedPlaceholder(sheetID, outputFormat, feedBaseUrl) {
     return { feedXml: placeholderFeed, contentType, statusCode };
 }
 
+/**
+ * Resolves the effective character limit from a query parameter, falling back to defaultCharLimit
+ * and capping at maxCharLimit.
+ *
+ * @param {string|number|undefined} queryCharLimit Raw `char_limit` query value.
+ * @param {number} defaultCharLimit Default limit defined by the endpoint.
+ * @param {number} [maxCharLimit=10000] Maximum allowed character limit.
+ * @returns {number} Effective character limit.
+ */
+function resolveCharLimit(queryCharLimit, defaultCharLimit, maxCharLimit = 10000) {
+    if (queryCharLimit !== undefined && queryCharLimit !== null && queryCharLimit !== '') {
+        const parsed = parseInt(queryCharLimit, 10);
+        if (!isNaN(parsed) && parsed > 0) {
+            return Math.min(parsed, maxCharLimit);
+        }
+    }
+    return defaultCharLimit;
+}
+
+/**
+ * Builds an RFC 9457 Problem Details payload for structured machine-readable error responses.
+ *
+ * @param {number} status HTTP status code.
+ * @param {object} options Problem detail fields.
+ * @returns {object} RFC 9457 Problem Details object.
+ */
+function buildProblemDetails(status, {
+    type,
+    title,
+    detail,
+    code,
+    remediation,
+    retryable = false,
+    ...extensions
+}) {
+    return {
+        type: `https://crssnt.com/errors/${type}`,
+        title,
+        status,
+        detail,
+        code,
+        ...(remediation ? { remediation } : {}),
+        retryable,
+        ...extensions
+    };
+}
+
 module.exports = {
     getSheetData, buildFeedData, fetchUrlContent, parseXmlFeedWithCheerio,
     normalizeParsedFeed, processMultipleUrls, generateRssFeed, generateAtomFeed,
     generateJsonFeedObject, generateMarkdown, generateBlockedFeedPlaceholder, parseDateString,
-    escapeMarkdown, escapeXmlMinimal
+    escapeMarkdown, escapeXmlMinimal, resolveCharLimit, buildProblemDetails
 };

@@ -16,6 +16,22 @@ const BLOCKED_SHEET_IDS = new Set(BLOCKED_SHEET_IDS_STRING.split(',').map(id => 
 initializeApp();
 
 /**
+ * Sends an RFC 9457 Problem Details JSON response.
+ *
+ * @param {import('firebase-functions/v2/https').Response} response Express/Firebase response object.
+ * @param {number} statusCode HTTP status code.
+ * @param {object} problemOptions Problem Details fields.
+ * @returns {import('firebase-functions/v2/https').Response}
+ */
+function sendProblemResponse(response, statusCode, problemOptions) {
+  const payload = feedUtils.buildProblemDetails(statusCode, problemOptions);
+  return response
+    .status(statusCode)
+    .contentType('application/problem+json; charset=utf-8')
+    .send(JSON.stringify(payload, null, 2));
+}
+
+/**
  * Handles requests for converting Google Sheet data into a feed (RSS, Atom, JSON, Markdown).
  * It fetches data from a specified Google Sheet, processes it, and formats it into the desired feed type.
  *
@@ -79,8 +95,7 @@ async function handleSheetRequest(
           effectiveItemLimit = Math.min(functionDefinedItemLimit, queryLimit);
       }
   }
-  // charLimit not configurable via query param for now
-  const effectiveCharLimit = functionDefinedCharLimit;
+  const effectiveCharLimit = feedUtils.resolveCharLimit(request.query.char_limit, functionDefinedCharLimit);
 
   if (Array.isArray(sheetNames)) {
       sheetNames = sheetNames.filter(name => name && typeof name === 'string' && name.trim() !== '');
@@ -91,7 +106,15 @@ async function handleSheetRequest(
 
   if (!sheetID) {
     response.set('Cache-Control', 'public, max-age=3600, s-maxage=3600');
-    return response.status(400).send('Sheet ID not provided in query (?id=) or path.');
+    return sendProblemResponse(response, 400, {
+      type: 'missing-parameter',
+      title: 'Missing Required Parameter',
+      detail: 'Sheet ID not provided in query (?id=) or path.',
+      code: 'MISSING_SHEET_ID',
+      parameter: 'id',
+      remediation: "Provide a Google Sheet ID using '?id=SHEET_ID'.",
+      retryable: false
+    });
   }
 
     if (BLOCKED_SHEET_IDS.has(sheetID)) {
@@ -134,32 +157,68 @@ async function handleSheetRequest(
 
     console.error(`Error processing sheet ${sheetID} for ${outputFormat}:`, err);
     let statusCode = 500;
-    let message = 'Something went wrong processing the spreadsheet.';
     let errorCacheSeconds = 0;
+    let problemOptions = {
+      type: 'internal-error',
+      title: 'Internal Server Error',
+      detail: 'Something went wrong processing the spreadsheet.',
+      code: 'SHEET_PROCESSING_ERROR',
+      remediation: 'Retry the request later.',
+      retryable: true
+    };
 
     if (err.code === 404 || (err.message && err.message.includes('Requested entity was not found'))) {
       statusCode = 404;
-      message = 'Spreadsheet not found. Check the Sheet ID.';
       errorCacheSeconds = 21600; // 6 hours negative cache for non-existent sheets
-    } 
-    
-    else if (err.code === 403) {
-       statusCode = 403;
-       message = 'Permission denied. Check API key validity or Sheet sharing settings.';
-       if (err.message && err.message.includes('API key not valid')) {
-          message = 'Permission denied. The API key is not valid or not authorized for this sheet.';
-       }
-       errorCacheSeconds = 900; // 15 minutes negative cache for permission errors
+      problemOptions = {
+        type: 'sheet-not-found',
+        title: 'Spreadsheet Not Found',
+        detail: 'Spreadsheet not found. Check the Sheet ID.',
+        code: 'SHEET_NOT_FOUND',
+        remediation: 'Verify the Google Sheet ID exists and has not been deleted.',
+        retryable: false
+      };
+    } else if (err.code === 403) {
+      statusCode = 403;
+      const isInvalidApiKey = err.message && err.message.includes('API key not valid');
+      const detail = isInvalidApiKey
+        ? 'Permission denied. The API key is not valid or not authorized for this sheet.'
+        : 'Permission denied. Check API key validity or Sheet sharing settings.';
+      errorCacheSeconds = 900; // 15 minutes negative cache for permission errors
+      problemOptions = {
+        type: 'permission-denied',
+        title: 'Permission Denied',
+        detail,
+        code: isInvalidApiKey ? 'INVALID_API_KEY' : 'SHEET_PERMISSION_DENIED',
+        remediation: "Ensure the Google Sheet sharing is set to 'Anyone with the link can view'.",
+        retryable: false
+      };
     } else if (err.message && err.message.includes('Unable to parse range')) {
-       statusCode = 400;
-       const requestedName = Array.isArray(sheetNames) ? sheetNames.join(', ') : (sheetNames || 'default');
-       message = `Sheet named "${requestedName}" not found or invalid range.`;
-       errorCacheSeconds = 3600; // 1 hour negative cache for invalid sheet names
+      statusCode = 400;
+      const requestedName = Array.isArray(sheetNames) ? sheetNames.join(', ') : (sheetNames || 'default');
+      errorCacheSeconds = 3600; // 1 hour negative cache for invalid sheet names
+      problemOptions = {
+        type: 'invalid-sheet-name',
+        title: 'Invalid Sheet or Range',
+        detail: `Sheet named "${requestedName}" not found or invalid range.`,
+        code: 'INVALID_SHEET_NAME',
+        parameter: 'name',
+        remediation: "Check that the tab name passed in '?name=' matches a tab in the spreadsheet.",
+        retryable: false
+      };
     } else if (err.code === 429 || err.status === 429 || (err.message && err.message.includes('Quota exceeded'))) {
-       statusCode = 429;
-       message = 'Rate limit exceeded when fetching spreadsheet data. Please retry shortly.';
-       errorCacheSeconds = 30;
-       response.set('Retry-After', '30');
+      statusCode = 429;
+      errorCacheSeconds = 30;
+      response.set('Retry-After', '30');
+      problemOptions = {
+        type: 'upstream-rate-limit',
+        title: 'Upstream Quota Exceeded',
+        detail: 'Google Sheets API quota reached. Please back off.',
+        code: 'GOOGLE_SHEETS_429',
+        retry_after_seconds: 30,
+        remediation: 'Wait at least 30 seconds before retrying.',
+        retryable: true
+      };
     }
 
     if (errorCacheSeconds > 0) {
@@ -168,7 +227,7 @@ async function handleSheetRequest(
       response.set('Cache-Control', 'no-cache, no-store, must-revalidate');
     }
 
-    return response.status(statusCode).send(message);
+    return sendProblemResponse(response, statusCode, problemOptions);
   }
 }
 
@@ -221,11 +280,20 @@ async function handleUrlRequest(
       }
   }
 
-  const effectiveCharLimit = functionDefinedCharLimit;
+  const effectiveCharLimit = feedUtils.resolveCharLimit(request.query.char_limit, functionDefinedCharLimit);
 
   if (!sourceUrls || (Array.isArray(sourceUrls) && sourceUrls.filter(u => String(u || '').trim()).length === 0)) {
       response.set('Cache-Control', 'public, max-age=3600, s-maxage=3600');
-      return response.status(400).send('Source URL(s) not provided. Use query parameter "?url=FEED_URL". You can provide multiple "url" parameters.');
+      return sendProblemResponse(response, 400, {
+        type: 'missing-parameter',
+        title: 'Missing Required Parameter',
+        detail: 'Source URL(s) not provided. Use query parameter "?url=FEED_URL". You can provide multiple "url" parameters.',
+        code: 'MISSING_FEED_URL',
+        parameter: 'url',
+        remediation: "Provide at least one feed URL using '?url=https://...'.",
+        example: 'https://crssnt.com/v1/feed/md/?url=https://news.ycombinator.com/rss',
+        retryable: false
+      });
   }
 
   if (!Array.isArray(sourceUrls)) {
@@ -235,12 +303,29 @@ async function handleUrlRequest(
 
   if (sourceUrls.length === 0) {
     response.set('Cache-Control', 'public, max-age=3600, s-maxage=3600');
-    return response.status(400).send('No valid source URLs provided after trimming.');
+    return sendProblemResponse(response, 400, {
+      type: 'invalid-parameter',
+      title: 'Invalid Parameter Value',
+      detail: 'No valid source URLs provided after trimming.',
+      code: 'EMPTY_FEED_URL',
+      parameter: 'url',
+      remediation: 'Provide a non-empty http or https feed URL.',
+      retryable: false
+    });
   }
 
   if (sourceUrls.length > functionDefinedUrlLimit) {
     response.set('Cache-Control', 'public, max-age=3600, s-maxage=3600');
-    return response.status(400).send(`Too many source URLs provided. The maximum allowed is ${functionDefinedUrlLimit}. You provided ${sourceUrls.length}.`);
+    return sendProblemResponse(response, 400, {
+      type: 'too-many-urls',
+      title: 'Too Many Source URLs',
+      detail: `Too many source URLs provided. The maximum allowed is ${functionDefinedUrlLimit}. You provided ${sourceUrls.length}.`,
+      code: 'TOO_MANY_FEED_URLS',
+      parameter: 'url',
+      max_urls: functionDefinedUrlLimit,
+      remediation: `Reduce the number of 'url' query parameters to ${functionDefinedUrlLimit} or fewer.`,
+      retryable: false
+    });
   }
 
   for (const url of sourceUrls) {
@@ -248,7 +333,15 @@ async function handleUrlRequest(
           new URL(url);
       } catch (e) {
           response.set('Cache-Control', 'public, max-age=3600, s-maxage=3600');
-          return response.status(400).send(`Invalid source URL format: ${url}`);
+          return sendProblemResponse(response, 400, {
+            type: 'invalid-url',
+            title: 'Invalid Source URL Format',
+            detail: `Invalid source URL format: ${url}`,
+            code: 'INVALID_FEED_URL',
+            parameter: 'url',
+            remediation: 'Ensure the URL includes a valid scheme (https:// or http://).',
+            retryable: false
+          });
       }
   }
   
@@ -285,17 +378,49 @@ async function handleUrlRequest(
   } catch (err) {
       console.error(`Error processing URLs [${sourceUrls.join(', ')}] for ${outputFormat}:`, err);
       let statusCode = 500;
-      let message = 'Something went wrong processing the external feed.';
       let errorCacheSeconds = 0;
+      let problemOptions = {
+        type: 'internal-error',
+        title: 'Internal Server Error',
+        detail: 'Something went wrong processing the external feed.',
+        code: 'FEED_PROCESSING_ERROR',
+        remediation: 'Retry the request later.',
+        retryable: true
+      };
 
       if (err.message && (err.message.includes('Failed to fetch') || err.message.includes('invalid URL'))) {
           statusCode = 400;
-          message = `Could not fetch or invalid source URL(s): ${sourceUrls.join(', ')}. Details: ${err.message}`;
           errorCacheSeconds = 300;
+          problemOptions = {
+            type: 'upstream-fetch-failed',
+            title: 'Failed to Fetch Source Feed',
+            detail: `Could not fetch or invalid source URL(s): ${sourceUrls.join(', ')}. Details: ${err.message}`,
+            code: 'FEED_FETCH_FAILED',
+            remediation: 'Verify the source URLs are publicly reachable and returning HTTP 200.',
+            retryable: true
+          };
       } else if (err.message && err.message.includes('Unknown feed type')) {
           statusCode = 400;
-          message = `Could not determine feed type (RSS or Atom) for URL(s): ${sourceUrls.join(', ')}.`;
           errorCacheSeconds = 1800;
+          problemOptions = {
+            type: 'unknown-feed-type',
+            title: 'Unknown Feed Type',
+            detail: `Could not determine feed type (RSS or Atom) for URL(s): ${sourceUrls.join(', ')}.`,
+            code: 'UNKNOWN_FEED_TYPE',
+            remediation: 'Ensure the URL points to a valid RSS 2.0 or Atom XML feed.',
+            retryable: false
+          };
+      } else if (err.message && err.message.includes('No valid feed items could be fetched')) {
+          statusCode = 400;
+          errorCacheSeconds = 300;
+          problemOptions = {
+            type: 'no-valid-items',
+            title: 'No Valid Feed Items',
+            detail: err.message,
+            code: 'NO_VALID_FEED_ITEMS',
+            remediation: 'Verify the source feed URLs are reachable and contain valid RSS or Atom items.',
+            retryable: true
+          };
       }
 
       if (errorCacheSeconds > 0) {
@@ -304,7 +429,7 @@ async function handleUrlRequest(
         response.set('Cache-Control', 'no-cache, no-store, must-revalidate');
       }
 
-      return response.status(statusCode).send(message);
+      return sendProblemResponse(response, statusCode, problemOptions);
   }
 }
 

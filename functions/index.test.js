@@ -9,7 +9,9 @@ const {
     normalizeParsedFeed, 
     parseDateString,
     processMultipleUrls,
-    escapeXmlMinimal // Added for testing generateRssFeed notices
+    escapeXmlMinimal, // Added for testing generateRssFeed notices
+    resolveCharLimit,
+    buildProblemDetails
 } = require('./helper');
 const { format, formatISO, parseISO } = require('date-fns');
 
@@ -674,5 +676,62 @@ describe('Content Prioritization and Cleaning', () => {
         // Test JSON output
         const jsonResult = generateJsonFeedObject(feedData, false, false, true);
         expect(jsonResult.items[0].content_text).toBe(expected);
+    });
+});
+
+describe('resolveCharLimit (Phase 1.3 - Configurable char_limit)', () => {
+    it('should return defaultCharLimit when queryCharLimit is undefined or invalid', () => {
+        expect(resolveCharLimit(undefined, 500)).toBe(500);
+        expect(resolveCharLimit('', 500)).toBe(500);
+        expect(resolveCharLimit('abc', 500)).toBe(500);
+        expect(resolveCharLimit('-10', 500)).toBe(500);
+        expect(resolveCharLimit('0', 500)).toBe(500);
+    });
+
+    it('should parse valid positive char_limit values and cap at maxCharLimit', () => {
+        expect(resolveCharLimit('1500', 500)).toBe(1500);
+        expect(resolveCharLimit('120', 500)).toBe(120);
+        expect(resolveCharLimit('50000', 500)).toBe(10000);
+    });
+});
+
+describe('buildProblemDetails (Phase 1.2 - RFC 9457 Structured Errors)', () => {
+    it('should construct an RFC 9457 problem details object with remediation and extensions', () => {
+        const problem = buildProblemDetails(400, {
+            type: 'missing-parameter',
+            title: 'Missing Required Parameter',
+            detail: 'No valid source URLs provided.',
+            code: 'MISSING_FEED_URL',
+            parameter: 'url',
+            remediation: "Provide at least one feed URL using '?url=https://...'.",
+            retryable: false
+        });
+
+        expect(problem).toEqual({
+            type: 'https://crssnt.com/errors/missing-parameter',
+            title: 'Missing Required Parameter',
+            status: 400,
+            detail: 'No valid source URLs provided.',
+            code: 'MISSING_FEED_URL',
+            parameter: 'url',
+            remediation: "Provide at least one feed URL using '?url=https://...'.",
+            retryable: false
+        });
+    });
+
+    it('should support retryable 429 rate limit problem details', () => {
+        const problem = buildProblemDetails(429, {
+            type: 'upstream-rate-limit',
+            title: 'Upstream Quota Exceeded',
+            detail: 'Google Sheets API quota reached. Please back off.',
+            code: 'GOOGLE_SHEETS_429',
+            retry_after_seconds: 30,
+            retryable: true
+        });
+
+        expect(problem.status).toBe(429);
+        expect(problem.retryable).toBe(true);
+        expect(problem.retry_after_seconds).toBe(30);
+        expect(problem.type).toBe('https://crssnt.com/errors/upstream-rate-limit');
     });
 });
