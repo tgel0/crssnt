@@ -130,7 +130,7 @@ async function handleSheetRequest(
     const pathAndQuery = request.originalUrl || request.url;
     const requestUrl = `${baseUrl}${pathAndQuery}`;
 
-    const feedData = feedUtils.buildFeedData(sheetData, mode, sheetTitle, sheetID, requestUrl, effectiveItemLimit, effectiveCharLimit, isPreviewContext, sinceTimestamp);
+    const feedData = feedUtils.buildFeedData(sheetData, mode, sheetTitle, sheetID, requestUrl, effectiveItemLimit, effectiveCharLimit, isPreviewContext, sinceTimestamp, isLlmCompact);
 
     let feedOutput = '';
     let contentType = '';
@@ -330,16 +330,16 @@ async function handleUrlRequest(
 
   for (const url of sourceUrls) {
       try {
-          new URL(url);
+          feedUtils.validateSafeHttpUrl(url);
       } catch (e) {
           response.set('Cache-Control', 'public, max-age=3600, s-maxage=3600');
           return sendProblemResponse(response, 400, {
             type: 'invalid-url',
-            title: 'Invalid Source URL Format',
-            detail: `Invalid source URL format: ${url}`,
+            title: 'Invalid or Disallowed Source URL',
+            detail: e.message,
             code: 'INVALID_FEED_URL',
             parameter: 'url',
-            remediation: 'Ensure the URL includes a valid scheme (https:// or http://).',
+            remediation: 'Provide a public http:// or https:// feed URL (private IPs, localhost, and non-HTTP schemes are not allowed).',
             retryable: false
           });
       }
@@ -350,7 +350,7 @@ async function handleUrlRequest(
   const requestUrl = `${baseUrl}${pathAndQuery}`;
 
   try {
-      const feedData = await feedUtils.processMultipleUrls(sourceUrls, requestUrl, effectiveItemLimit, effectiveCharLimit, groupByFeed, sinceTimestamp);
+      const feedData = await feedUtils.processMultipleUrls(sourceUrls, requestUrl, effectiveItemLimit, effectiveCharLimit, groupByFeed, sinceTimestamp, isLlmCompact);
 
       let feedOutput = '';
       let contentType = '';
@@ -388,29 +388,7 @@ async function handleUrlRequest(
         retryable: true
       };
 
-      if (err.message && (err.message.includes('Failed to fetch') || err.message.includes('invalid URL'))) {
-          statusCode = 400;
-          errorCacheSeconds = 300;
-          problemOptions = {
-            type: 'upstream-fetch-failed',
-            title: 'Failed to Fetch Source Feed',
-            detail: `Could not fetch or invalid source URL(s): ${sourceUrls.join(', ')}. Details: ${err.message}`,
-            code: 'FEED_FETCH_FAILED',
-            remediation: 'Verify the source URLs are publicly reachable and returning HTTP 200.',
-            retryable: true
-          };
-      } else if (err.message && err.message.includes('Unknown feed type')) {
-          statusCode = 400;
-          errorCacheSeconds = 1800;
-          problemOptions = {
-            type: 'unknown-feed-type',
-            title: 'Unknown Feed Type',
-            detail: `Could not determine feed type (RSS or Atom) for URL(s): ${sourceUrls.join(', ')}.`,
-            code: 'UNKNOWN_FEED_TYPE',
-            remediation: 'Ensure the URL points to a valid RSS 2.0 or Atom XML feed.',
-            retryable: false
-          };
-      } else if (err.message && err.message.includes('No valid feed items could be fetched')) {
+      if (err.message && err.message.includes('No valid feed items could be fetched')) {
           statusCode = 400;
           errorCacheSeconds = 300;
           problemOptions = {
@@ -419,7 +397,8 @@ async function handleUrlRequest(
             detail: err.message,
             code: 'NO_VALID_FEED_ITEMS',
             remediation: 'Verify the source feed URLs are reachable and contain valid RSS or Atom items.',
-            retryable: true
+            retryable: true,
+            ...(Array.isArray(err.failedSources) && err.failedSources.length > 0 ? { failed_sources: err.failedSources } : {})
           };
       }
 

@@ -1,8 +1,239 @@
 const crypto = require('crypto');
+const dns = require('dns');
+const net = require('net');
 const { google } = require('googleapis');
 const sheets = google.sheets('v4');
-const { parseISO, isValid, format, formatISO } = require('date-fns');
+const { parseISO, isValid, formatISO } = require('date-fns');
 const cheerio = require('cheerio'); 
+
+const DISALLOWED_HOSTNAMES = new Set([
+    'localhost',
+    'metadata.google.internal'
+]);
+
+let activeDnsLookup = (hostname, options) => dns.promises.lookup(hostname, options);
+
+/**
+ * Overrides the DNS lookup function (primarily for unit testing).
+ * Pass null/undefined to restore the default `dns.promises.lookup`.
+ *
+ * @param {Function|null|undefined} lookupFn Custom DNS lookup function.
+ */
+function setDnsLookup(lookupFn) {
+    activeDnsLookup = typeof lookupFn === 'function'
+        ? lookupFn
+        : (hostname, options) => dns.promises.lookup(hostname, options);
+}
+
+/**
+ * Parses an IPv4 dotted string into a 4-element octet array, or returns null.
+ *
+ * @param {string} ip IPv4 address string.
+ * @returns {number[]|null}
+ */
+function parseIpv4Octets(ip) {
+    const parts = ip.split('.');
+    if (parts.length !== 4) return null;
+    const octets = [];
+    for (const part of parts) {
+        if (!/^\d+$/.test(part)) return null;
+        const num = Number(part);
+        if (num < 0 || num > 255) return null;
+        octets.push(num);
+    }
+    return octets;
+}
+
+/**
+ * Checks if IPv4 octets fall in loopback, private, link-local, CGNAT, unspecified, or reserved ranges.
+ *
+ * @param {number[]} octets 4-element IPv4 octet array.
+ * @returns {boolean}
+ */
+function isDisallowedIpv4Octets(octets) {
+    const [a, b] = octets;
+    if (a === 0) return true; // 0.0.0.0/8 (unspecified / current network)
+    if (a === 10) return true; // 10.0.0.0/8 (RFC 1918)
+    if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT)
+    if (a === 127) return true; // 127.0.0.0/8 (loopback)
+    if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local / cloud metadata)
+    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC 1918)
+    if (a === 192 && b === 168) return true; // 192.168.0.0/16 (RFC 1918)
+    if (a >= 224) return true; // Multicast & reserved
+    return false;
+}
+
+/**
+ * Expands an IPv6 literal into 8 16-bit integer groups, or returns null if invalid.
+ *
+ * @param {string} ip IPv6 address string.
+ * @returns {number[]|null}
+ */
+function parseIpv6Groups(ip) {
+    const zoneIndex = ip.indexOf('%');
+    const clean = (zoneIndex !== -1 ? ip.slice(0, zoneIndex) : ip).toLowerCase();
+    const doubleColonParts = clean.split('::');
+    if (doubleColonParts.length > 2) return null;
+
+    const parseSide = (side) => {
+        if (!side) return [];
+        const tokens = side.split(':');
+        const out = [];
+        for (let i = 0; i < tokens.length; i++) {
+            const token = tokens[i];
+            if (token.includes('.')) {
+                if (i !== tokens.length - 1) return null;
+                const octets = parseIpv4Octets(token);
+                if (!octets) return null;
+                out.push((octets[0] << 8) | octets[1]);
+                out.push((octets[2] << 8) | octets[3]);
+            } else {
+                if (!/^[0-9a-f]{1,4}$/.test(token)) return null;
+                out.push(parseInt(token, 16));
+            }
+        }
+        return out;
+    };
+
+    if (doubleColonParts.length === 1) {
+        const groups = parseSide(doubleColonParts[0]);
+        return groups && groups.length === 8 ? groups : null;
+    }
+
+    const left = parseSide(doubleColonParts[0]);
+    const right = parseSide(doubleColonParts[1]);
+    if (!left || !right) return null;
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1) return null;
+    return [...left, ...new Array(missing).fill(0), ...right];
+}
+
+/**
+ * Returns true if an IPv4 or IPv6 address is private, loopback, link-local, CGNAT, unspecified, or disallowed.
+ *
+ * @param {string} ip Raw IP address string.
+ * @returns {boolean}
+ */
+function isPrivateOrDisallowedIp(ip) {
+    if (typeof ip !== 'string' || !ip) return true;
+    const clean = ip.replace(/^\[|\]$/g, '').split('%')[0];
+    const ipVersion = net.isIP(clean);
+    if (ipVersion === 4) {
+        const octets = parseIpv4Octets(clean);
+        return !octets || isDisallowedIpv4Octets(octets);
+    }
+    if (ipVersion === 6) {
+        const groups = parseIpv6Groups(clean);
+        if (!groups) return true;
+        const isAllZeroPrefix6 = groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0 && groups[4] === 0;
+        // :: (unspecified) and ::1 (loopback)
+        if (isAllZeroPrefix6 && groups[5] === 0 && groups[6] === 0 && (groups[7] === 0 || groups[7] === 1)) {
+            return true;
+        }
+        // ::ffff:0:0/96 (IPv4-mapped IPv6)
+        if (isAllZeroPrefix6 && groups[5] === 0xffff) {
+            const octets = [
+                (groups[6] >> 8) & 0xff,
+                groups[6] & 0xff,
+                (groups[7] >> 8) & 0xff,
+                groups[7] & 0xff
+            ];
+            return isDisallowedIpv4Octets(octets);
+        }
+        // fc00::/7 (Unique local address)
+        if ((groups[0] & 0xfe00) === 0xfc00) return true;
+        // fe80::/10 (Link-local)
+        if ((groups[0] & 0xffc0) === 0xfe80) return true;
+        // ff00::/8 (Multicast)
+        if ((groups[0] & 0xff00) === 0xff00) return true;
+        return false;
+    }
+    return true;
+}
+
+/**
+ * Validates that a URL uses http/https and does not target localhost, local/internal hostnames,
+ * or private/loopback/link-local/CGNAT IP literals.
+ *
+ * @param {string} urlString URL to validate.
+ * @returns {URL} Parsed URL object.
+ */
+function validateSafeHttpUrl(urlString) {
+    let parsed;
+    try {
+        parsed = new URL(urlString);
+    } catch (e) {
+        throw new Error(`Invalid source URL format: ${urlString}`);
+    }
+
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new Error(`Unsupported URL protocol "${parsed.protocol}" for ${urlString}. Only http: and https: are allowed.`);
+    }
+
+    const cleanHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+    if (!cleanHost) {
+        throw new Error(`Missing hostname in URL: ${urlString}`);
+    }
+
+    if (
+        DISALLOWED_HOSTNAMES.has(cleanHost) ||
+        cleanHost.endsWith('.localhost') ||
+        cleanHost.endsWith('.local') ||
+        cleanHost.endsWith('.internal')
+    ) {
+        throw new Error(`Disallowed local or internal hostname "${cleanHost}" in URL: ${urlString}`);
+    }
+
+    if (net.isIP(cleanHost) !== 0 && isPrivateOrDisallowedIp(cleanHost)) {
+        throw new Error(`Disallowed private or reserved IP address "${cleanHost}" in URL: ${urlString}`);
+    }
+
+    return parsed;
+}
+
+/**
+ * Resolves a hostname via DNS and verifies every returned IP address is public.
+ *
+ * @param {string} hostname Hostname or IP literal to check.
+ * @param {Function} [lookupFn] Optional custom DNS lookup function.
+ * @returns {Promise<void>}
+ */
+async function assertPublicHost(hostname, lookupFn = activeDnsLookup) {
+    const cleanHost = String(hostname || '').replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+    if (!cleanHost) {
+        throw new Error('Hostname is empty.');
+    }
+
+    if (net.isIP(cleanHost) !== 0) {
+        if (isPrivateOrDisallowedIp(cleanHost)) {
+            throw new Error(`Disallowed private or reserved IP address: ${cleanHost}`);
+        }
+        return;
+    }
+
+    const records = await lookupFn(cleanHost, { all: true });
+    const addresses = Array.isArray(records) ? records : (records ? [records] : []);
+    if (addresses.length === 0) {
+        throw new Error(`DNS lookup returned no addresses for host: ${cleanHost}`);
+    }
+
+    for (const entry of addresses) {
+        const ip = entry && entry.address;
+        if (!ip || isPrivateOrDisallowedIp(ip)) {
+            throw new Error(`Host "${cleanHost}" resolved to a disallowed private or local IP address (${ip})`);
+        }
+    }
+}
+
+/**
+ * Wraps text in a CDATA section while escaping any literal `]]>` terminator sequence.
+ *
+ * @param {string} str Input string.
+ * @returns {string} Safely wrapped CDATA block.
+ */
+function wrapCdata(str) {
+    return `<![CDATA[${String(str ?? '').replace(/\]\]>/g, ']]]]><![CDATA[>')}]]>`;
+}
 
 
 // --- XML/Markdown Escaping ---
@@ -226,7 +457,7 @@ function generateFeedManualModeInternal(values) {
     return items;
 }
 
-function buildFeedData(sheetData, mode, sheetTitle, sheetID, requestUrl, itemLimit = 50, charLimit = 500, isPreview = false, sinceTimestamp = null) {
+function buildFeedData(sheetData, mode, sheetTitle, sheetID, requestUrl, itemLimit = 50, charLimit = 500, isPreview = false, sinceTimestamp = null, isLlmCompact = false) {
     let allItems = [];
     let anySheetWasItemLimited = false;
     let anySheetWasCharLimited = false;
@@ -241,11 +472,9 @@ function buildFeedData(sheetData, mode, sheetTitle, sheetID, requestUrl, itemLim
             anySheetWasItemLimited = true;
         }
 
-        // Apply charLimit per sheet
+        // Apply charLimit per sheet (stripping HTML first when in llm_compact mode)
         itemsFromSheet = itemsFromSheet.map(item => {
-            const desc = String(item.descriptionContent || '');
-            if (desc.length > charLimit) {
-                item.descriptionContent = desc.slice(0, charLimit) + '...';
+            if (applyItemDescriptionLimit(item, charLimit, isLlmCompact)) {
                 anySheetWasCharLimited = true;
             }
             return item;
@@ -288,17 +517,133 @@ function buildFeedData(sheetData, mode, sheetTitle, sheetID, requestUrl, itemLim
     };
 }
 
-// --- External Feed Fetching & Parsing ---
-async function fetchUrlContent(url) {
-    try {
-        const response = await fetch(url, { headers: { 'User-Agent': 'crssnt-feed-generator/1.0 (+https://crssnt.com)' }});
-        if (!response.ok) {
-            throw new Error(`Failed to fetch ${url}: ${response.status} ${response.statusText}`);
-        }
-        return await response.text();
-    } catch (error) {
-        throw error; 
+/**
+ * Applies optional HTML stripping (for llm_compact) and charLimit truncation to an item.
+ * Sets `item.isHtmlStripped = true` when HTML has already been stripped so serializers do not strip twice.
+ *
+ * @param {object} item Feed item object.
+ * @param {number} charLimit Maximum description length (or Infinity).
+ * @param {boolean} isLlmCompact Whether compact LLM mode is enabled.
+ * @returns {boolean} True if the item description was truncated.
+ */
+function applyItemDescriptionLimit(item, charLimit, isLlmCompact) {
+    let desc = String(item.descriptionContent || '');
+    if (isLlmCompact) {
+        desc = getCleanTextFromHtml(desc);
+        item.isHtmlStripped = true;
     }
+    if (charLimit !== Infinity && desc.length > charLimit) {
+        item.descriptionContent = desc.slice(0, charLimit) + '...';
+        return true;
+    }
+    if (isLlmCompact) {
+        item.descriptionContent = desc;
+    }
+    return false;
+}
+
+/**
+ * Cancels an unconsumed fetch response body stream so underlying sockets are released promptly.
+ *
+ * @param {Response} response Fetch response object.
+ * @returns {Promise<void>}
+ */
+async function cancelResponseBody(response) {
+    if (response && response.body && typeof response.body.cancel === 'function') {
+        await response.body.cancel().catch(() => {});
+    }
+}
+
+// --- External Feed Fetching & Parsing ---
+async function readResponseTextWithLimit(response, maxBytes, targetUrl) {
+    if (response.body && typeof response.body.getReader === 'function') {
+        const reader = response.body.getReader();
+        const chunks = [];
+        let totalBytes = 0;
+
+        try {
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                const chunk = Buffer.from(value);
+                totalBytes += chunk.byteLength;
+                if (totalBytes > maxBytes) {
+                    await reader.cancel().catch(() => {});
+                    throw new Error(`Response body exceeded maximum allowed size of ${maxBytes} bytes for ${targetUrl}`);
+                }
+                chunks.push(chunk);
+            }
+            return Buffer.concat(chunks).toString('utf8');
+        } catch (err) {
+            await reader.cancel().catch(() => {});
+            throw err;
+        }
+    }
+
+    const text = await response.text();
+    const byteLength = Buffer.byteLength(String(text), 'utf8');
+    if (byteLength > maxBytes) {
+        throw new Error(`Response body exceeded maximum allowed size of ${maxBytes} bytes for ${targetUrl}`);
+    }
+    return text;
+}
+
+async function fetchUrlContent(url, options = {}) {
+    const {
+        timeoutMs = 8000,
+        maxBytes = 5 * 1024 * 1024,
+        maxRedirects = 5,
+        lookup = activeDnsLookup
+    } = options;
+
+    let currentUrl = url;
+    for (let redirectCount = 0; redirectCount <= maxRedirects; redirectCount++) {
+        const parsedUrl = validateSafeHttpUrl(currentUrl);
+        await assertPublicHost(parsedUrl.hostname, lookup);
+
+        const signal = AbortSignal.timeout(timeoutMs);
+        const response = await fetch(parsedUrl.href, {
+            headers: { 'User-Agent': 'crssnt-feed-generator/1.0 (+https://crssnt.com)' },
+            redirect: 'manual',
+            signal
+        });
+
+        const status = response.status;
+        if (status === 301 || status === 302 || status === 303 || status === 307 || status === 308) {
+            await cancelResponseBody(response);
+            if (redirectCount >= maxRedirects) {
+                throw new Error(`Too many redirects (max ${maxRedirects}) while fetching ${url}`);
+            }
+            const location = response.headers && typeof response.headers.get === 'function'
+                ? response.headers.get('location')
+                : (response.headers && response.headers.location);
+            if (!location) {
+                throw new Error(`Redirect response (${status}) missing Location header for ${currentUrl}`);
+            }
+            currentUrl = new URL(location, parsedUrl.href).href;
+            continue;
+        }
+
+        if (!response.ok) {
+            await cancelResponseBody(response);
+            throw new Error(`Failed to fetch ${currentUrl}: ${response.status} ${response.statusText}`);
+        }
+
+        const contentLengthHeader = response.headers && typeof response.headers.get === 'function'
+            ? response.headers.get('content-length')
+            : (response.headers && response.headers['content-length']);
+        if (contentLengthHeader !== undefined && contentLengthHeader !== null) {
+            const contentLength = parseInt(String(contentLengthHeader), 10);
+            if (!isNaN(contentLength) && contentLength > maxBytes) {
+                await cancelResponseBody(response);
+                throw new Error(`Response Content-Length (${contentLength} bytes) exceeds maximum allowed size of ${maxBytes} bytes for ${currentUrl}`);
+            }
+        }
+
+        return await readResponseTextWithLimit(response, maxBytes, currentUrl);
+    }
+
+    throw new Error(`Too many redirects (max ${maxRedirects}) while fetching ${url}`);
 }
 
 function parseXmlFeedWithCheerio(xmlString) {
@@ -308,7 +653,7 @@ function parseXmlFeedWithCheerio(xmlString) {
     });
 }
 
-function normalizeParsedFeed($, sourceUrl, itemLimit = Infinity, charLimit = Infinity) {
+function normalizeParsedFeed($, sourceUrl, itemLimit = Infinity, charLimit = Infinity, isLlmCompact = false) {
     const items = [];
     let feedTitle = '', feedLink = '', feedDescription = '', feedLastBuildDate = null,
         feedLanguage = 'en', feedGenerator = 'crssnt (converted)', feedId = sourceUrl;
@@ -390,12 +735,10 @@ function normalizeParsedFeed($, sourceUrl, itemLimit = Infinity, charLimit = Inf
         limitedItems = items.slice(0, itemLimit);
         itemCountLimited = true;
     }
-    // Apply charLimit to this individual feed's items
-    if (charLimit !== Infinity) {
+    // Apply charLimit to this individual feed's items (stripping HTML first when in llm_compact mode)
+    if (charLimit !== Infinity || isLlmCompact) {
         limitedItems = limitedItems.map(item => {
-            const desc = String(item.descriptionContent || '');
-            if (desc.length > charLimit) {
-                item.descriptionContent = desc.slice(0, charLimit) + '...';
+            if (applyItemDescriptionLimit(item, charLimit, isLlmCompact)) {
                 itemCharLimited = true;
             }
             return item;
@@ -424,7 +767,7 @@ function normalizeParsedFeed($, sourceUrl, itemLimit = Infinity, charLimit = Inf
     };
 }
 
-async function processMultipleUrls(sourceUrls, requestUrl, itemLimit = 50, charLimit = 500, groupByFeed = false, sinceTimestamp = null) {
+async function processMultipleUrls(sourceUrls, requestUrl, itemLimit = 50, charLimit = 500, groupByFeed = false, sinceTimestamp = null, isLlmCompact = false) {
     let allItems = [];
     const allFeedMetadata = []; 
     const failedSources = [];
@@ -435,7 +778,7 @@ async function processMultipleUrls(sourceUrls, requestUrl, itemLimit = 50, charL
         sourceUrls.map(async (sourceUrl) => {
             const xmlString = await fetchUrlContent(sourceUrl);
             const $ = parseXmlFeedWithCheerio(xmlString);
-            return normalizeParsedFeed($, sourceUrl, itemLimit, charLimit);
+            return normalizeParsedFeed($, sourceUrl, itemLimit, charLimit, isLlmCompact);
         })
     );
 
@@ -466,7 +809,9 @@ async function processMultipleUrls(sourceUrls, requestUrl, itemLimit = 50, charL
     });
 
     if (allItems.length === 0) { 
-        throw new Error('No valid feed items could be fetched or processed from the provided URLs.');
+        const err = new Error('No valid feed items could be fetched or processed from the provided URLs.');
+        err.failedSources = failedSources;
+        throw err;
     }
 
     if (!groupByFeed) {
@@ -557,12 +902,12 @@ function generateRssItemXml(itemData) {
                      ? itemData.dateObject
                      : null; 
 
-    const pubDateString = itemDate ? format(itemDate, "EEE, dd MMM yyyy HH:mm:ss 'GMT'", { timeZone: 'GMT' }) : '';
+    const pubDateString = itemDate ? itemDate.toUTCString() : '';
     const pubDateElement = pubDateString ? `<pubDate>${pubDateString}</pubDate>` : '';
 
 
-    const titleCDATA = `<![CDATA[${itemData.title || ''}]]>`;
-    const descriptionCDATA = `<![CDATA[${String(itemData.descriptionContent || '')}]]>`; 
+    const titleCDATA = wrapCdata(itemData.title || '');
+    const descriptionCDATA = wrapCdata(String(itemData.descriptionContent || '')); 
     const linkElement = itemData.link ? `<link>${escapeXmlMinimal(itemData.link)}</link>` : '';
     
     let guidElement;
@@ -592,7 +937,7 @@ function generateRssFeed(feedData) {
     const lastBuildDate = (metadata.lastBuildDate instanceof Date && isValid(metadata.lastBuildDate))
                           ? metadata.lastBuildDate
                           : new Date();
-    const lastBuildDateString = format(lastBuildDate, "EEE, dd MMM yyyy HH:mm:ss 'GMT'", { timeZone: 'GMT' });
+    const lastBuildDateString = lastBuildDate.toUTCString();
     const itemXmlStrings = items.map(item => generateRssItemXml(item)).join('\n            ');
 
     let descriptionText = metadata.description || '';
@@ -629,11 +974,11 @@ function generateAtomEntryXml(itemData, feedMetadata) {
         entryId = `${baseId}:${hash}`;
     }
 
-    const titleElement = `<title type="html"><![CDATA[${title}]]></title>`; 
+    const titleElement = `<title type="html">${wrapCdata(title)}</title>`; 
     const idElement = `<id>${escapeXmlMinimal(entryId)}</id>`;
     const updatedElement = `<updated>${updatedString}</updated>`;
     const linkElement = link ? `<link href="${escapeXmlMinimal(link)}" rel="alternate" />` : '';
-    const contentElement = `<content type="html"><![CDATA[${description}]]></content>`;
+    const contentElement = `<content type="html">${wrapCdata(description)}</content>`;
     const customFieldsXml = generateCustomFieldsXml(itemData.customFields);
 
     return `<entry>\n                ${titleElement}\n                ${idElement}\n                ${updatedElement}\n                ${linkElement}\n                ${contentElement}\n                ${customFieldsXml ? customFieldsXml + '\n            ' : ''}</entry>`;
@@ -657,7 +1002,7 @@ function generateAtomFeed(feedData) {
     if (metadata.itemCountLimited || metadata.itemCharLimited) {
         subtitleText += ' [Note: Feed content may be truncated due to limits.]';
     }
-   const subtitleElement = subtitleText ? `<subtitle type="html"><![CDATA[${subtitleText}]]></subtitle>` : '';
+   const subtitleElement = subtitleText ? `<subtitle type="html">${wrapCdata(subtitleText)}</subtitle>` : '';
 
    return `<?xml version="1.0" encoding="utf-8"?>\n<feed xmlns="http://www.w3.org/2005/Atom" ${metadata.language ? `xml:lang="${escapeXmlMinimal(metadata.language)}"` : ''}>\n<title>${escapeXmlMinimal(metadata.title || 'Untitled Feed')}</title>\n${subtitleElement}\n<link href="${escapeXmlMinimal(metadata.feedUrl || '')}" rel="self" type="application/atom+xml"/>\n<link href="${escapeXmlMinimal(metadata.link || '')}" rel="alternate"/>\n<id>${escapeXmlMinimal(feedId)}</id>\n<updated>${feedUpdatedString}</updated>\n${metadata.generator ? `<generator uri="https://github.com/tgel0/crssnt" version="1.0">${escapeXmlMinimal(metadata.generator)}</generator>\n` : ''}${entryXmlStrings}\n</feed>`;
 }
@@ -686,7 +1031,9 @@ function generateJsonFeedObject(feedData, groupByFeedInternal = false, multipleS
         }
         
         const description = String(item.descriptionContent || '');
-        const contentText = isLlmCompact ? getCleanTextFromHtml(description) : description;
+        const contentText = isLlmCompact
+            ? (item.isHtmlStripped ? description : getCleanTextFromHtml(description))
+            : description;
 
         const jsonItem = {
             id: isLlmCompact ? undefined : itemId, 
@@ -725,6 +1072,10 @@ function generateJsonFeedObject(feedData, groupByFeedInternal = false, multipleS
         if (metadata.language) jsonFeed.language = metadata.language;
         if (metadata.generator) jsonFeed._crssnt_generator = metadata.generator;
     }
+
+    if (Array.isArray(metadata.failedSources) && metadata.failedSources.length > 0) {
+        jsonFeed._crssnt_failed_sources = metadata.failedSources;
+    }
     
     Object.keys(jsonFeed).forEach(key => jsonFeed[key] === undefined && delete jsonFeed[key]);
     return jsonFeed;
@@ -759,7 +1110,9 @@ function generateMarkdown(feedData, groupByFeedInternal = false, multipleSources
                const groupItemStrings = [];
                group.items.forEach(item => {
                    let itemStr = `## ${item.title || '(Untitled)'}`;
-                   const cleanDescription = getCleanTextFromHtml(item.descriptionContent);
+                   const cleanDescription = item.isHtmlStripped
+                       ? String(item.descriptionContent || '')
+                       : getCleanTextFromHtml(item.descriptionContent);
                    if (cleanDescription) {
                        itemStr += ` ${cleanDescription}`;
                    }
@@ -773,7 +1126,9 @@ function generateMarkdown(feedData, groupByFeedInternal = false, multipleSources
        } else { 
            items.forEach(item => {
                let itemStr = `# ${item.title || '(Untitled)'}`;
-               const cleanDescription = getCleanTextFromHtml(item.descriptionContent);
+               const cleanDescription = item.isHtmlStripped
+                   ? String(item.descriptionContent || '')
+                   : getCleanTextFromHtml(item.descriptionContent);
                if (cleanDescription) {
                    itemStr += ` ${cleanDescription}`;
                }
@@ -816,26 +1171,24 @@ function generateMarkdown(feedData, groupByFeedInternal = false, multipleSources
            for (const sourceKey in groupedItems) {
                const group = groupedItems[sourceKey];
                md += `## From: ${escapeMarkdown(group.title)} ([${escapeMarkdown(group.url)}](${escapeMarkdown(group.url)}))\n\n`;
-               group.items.forEach(item => md += renderMarkdownItem(item, false)); 
+               group.items.forEach(item => md += renderMarkdownItem(item)); 
            }
        } else {
-           items.forEach(item => md += renderMarkdownItem(item, false)); 
+           items.forEach(item => md += renderMarkdownItem(item)); 
        }
    }
    return md;
 }
 
-function renderMarkdownItem(item, isLlmCompact = false) {
-    if (isLlmCompact) { 
-        let itemStr = `${item.title || '(Untitled)'} - ${String(item.descriptionContent || '').replace(/\n+/g, ' ')}`;
-        if (item.link) itemStr += ` (${item.link})`;
-        if (item.dateObject && isValid(item.dateObject)) itemStr += ` [${formatISO(item.dateObject)}]`;
-        return itemStr;
-    }
-
+function renderMarkdownItem(item) {
     let itemMd = `### ${escapeMarkdown(item.title || '(Untitled)')}\n\n`;
     if (item.dateObject instanceof Date && isValid(item.dateObject)) {
-        itemMd += `*Published: ${format(item.dateObject, 'PPPppp', { timeZone: 'GMT' })} (GMT)*\n`;
+        const utcFormatted = new Intl.DateTimeFormat('en-US', {
+            dateStyle: 'long',
+            timeStyle: 'medium',
+            timeZone: 'UTC'
+        }).format(item.dateObject);
+        itemMd += `*Published: ${utcFormatted} (UTC)*\n`;
     }
     if (item.link) {
         itemMd += `**Link:** [${escapeMarkdown(item.link)}](${escapeMarkdown(item.link)})\n`;
@@ -866,7 +1219,7 @@ function generateBlockedFeedPlaceholder(sheetID, outputFormat, feedBaseUrl) {
         placeholderFeed = `<?xml version="1.0" encoding="utf-8"?><feed xmlns="http://www.w3.org/2005/Atom"><title>${escapeXmlMinimal(placeholderTitle)}</title><link href="${escapeXmlMinimal(placeholderLink)}" rel="alternate"/><id>${escapeXmlMinimal(feedId)}</id><updated>${updated}</updated><subtitle>${escapeXmlMinimal(placeholderDesc)}</subtitle><entry><title>Sheet Unavailable</title><id>${escapeXmlMinimal(feedId)}:entry:${Date.now()}</id><updated>${updated}</updated><content type="text">${escapeXmlMinimal(placeholderDesc)}</content></entry></feed>`;
     } else { 
         contentType = 'application/rss+xml; charset=utf8';
-        const pubDate = format(new Date(), "EEE, dd MMM yyyy HH:mm:ss 'GMT'", { timeZone: 'GMT' }); 
+        const pubDate = new Date().toUTCString(); 
         placeholderFeed = `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>${escapeXmlMinimal(placeholderTitle)}</title><link>${escapeXmlMinimal(placeholderLink)}</link><description>${escapeXmlMinimal(placeholderDesc)}</description><lastBuildDate>${pubDate}</lastBuildDate><item><title>Sheet Unavailable</title><description>${escapeXmlMinimal(placeholderDesc)}</description><pubDate>${pubDate}</pubDate><guid isPermaLink="false">unavailable-${escapeXmlMinimal(sheetID)}-${Date.now()}</guid></item></channel></rss>`;
     }
     return { feedXml: placeholderFeed, contentType, statusCode };
@@ -923,5 +1276,6 @@ module.exports = {
     getSheetData, buildFeedData, fetchUrlContent, parseXmlFeedWithCheerio,
     normalizeParsedFeed, processMultipleUrls, generateRssFeed, generateAtomFeed,
     generateJsonFeedObject, generateMarkdown, generateBlockedFeedPlaceholder, parseDateString,
-    escapeMarkdown, escapeXmlMinimal, resolveCharLimit, buildProblemDetails
+    escapeMarkdown, escapeXmlMinimal, resolveCharLimit, buildProblemDetails,
+    validateSafeHttpUrl, assertPublicHost, isPrivateOrDisallowedIp, setDnsLookup, wrapCdata
 };
