@@ -303,10 +303,22 @@ function sortFeedItems(itemsData) {
     });
 }
 
+/**
+ * Builds a deterministic <= 40-char quotaUser token for Google Sheets API requests.
+ * Standard Google Sheet IDs are ~44 chars, exceeding the API's 40-char quotaUser limit.
+ *
+ * @param {string} sheetID Google Sheet ID.
+ * @returns {string} 32-char hex quota bucket key per sheet.
+ */
+function buildSheetQuotaUser(sheetID) {
+    return crypto.createHash('sha256').update(String(sheetID || '')).digest('hex').slice(0, 32);
+}
+
 // --- Google Sheet Fetching ---
-async function getSheetData(sheetID, sheetNames, apiKey) {
-    const metaRequest = { spreadsheetId: sheetID, key: apiKey };
-    const spreadsheetMeta = (await sheets.spreadsheets.get(metaRequest)).data;
+async function getSheetData(sheetID, sheetNames, apiKey, sheetsClient = sheets) {
+    const quotaUser = buildSheetQuotaUser(sheetID);
+    const metaRequest = { spreadsheetId: sheetID, key: apiKey, quotaUser };
+    const spreadsheetMeta = (await sheetsClient.spreadsheets.get(metaRequest)).data;
     const sheetTitle = spreadsheetMeta.properties.title;
     let targetSheetNames = [];
 
@@ -322,8 +334,8 @@ async function getSheetData(sheetID, sheetNames, apiKey) {
     }
 
     const ranges = targetSheetNames.map(name => name); // Sheet names are valid ranges
-    const valuesRequest = { spreadsheetId: sheetID, key: apiKey, ranges: ranges, majorDimension: 'ROWS' };
-    const batchGetResponse = (await sheets.spreadsheets.values.batchGet(valuesRequest)).data;
+    const valuesRequest = { spreadsheetId: sheetID, key: apiKey, quotaUser, ranges: ranges, majorDimension: 'ROWS' };
+    const batchGetResponse = (await sheetsClient.spreadsheets.values.batchGet(valuesRequest)).data;
     
     const sheetData = {}; // Store data keyed by sheet name
     if (batchGetResponse.valueRanges) {
@@ -1277,5 +1289,6 @@ module.exports = {
     normalizeParsedFeed, processMultipleUrls, generateRssFeed, generateAtomFeed,
     generateJsonFeedObject, generateMarkdown, generateBlockedFeedPlaceholder, parseDateString,
     escapeMarkdown, escapeXmlMinimal, resolveCharLimit, buildProblemDetails,
-    validateSafeHttpUrl, assertPublicHost, isPrivateOrDisallowedIp, setDnsLookup, wrapCdata
+    validateSafeHttpUrl, assertPublicHost, isPrivateOrDisallowedIp, setDnsLookup, wrapCdata,
+    buildSheetQuotaUser
 };

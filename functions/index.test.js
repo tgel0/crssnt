@@ -18,7 +18,9 @@ const {
     wrapCdata,
     escapeXmlMinimal, // Added for testing generateRssFeed notices
     resolveCharLimit,
-    buildProblemDetails
+    buildProblemDetails,
+    getSheetData,
+    buildSheetQuotaUser
 } = require('./helper');
 const { formatISO, parseISO } = require('date-fns');
 
@@ -1186,5 +1188,60 @@ describe('CDATA Escaping, UTC Dates, failedSources & llm_compact HTML Stripping 
 
         expect(redirectCancel).toHaveBeenCalledTimes(1);
         expect(errorCancel).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe('getSheetData quotaUser support (Option B)', () => {
+    it('should build a deterministic quotaUser token within Google API 40-char limit', () => {
+        const longSheetId = '10PYYVlS1OU8fkoFrotMzyhlQ5O-dJzAtrnz5Sp7tn8g';
+        expect(longSheetId.length).toBeGreaterThan(40);
+        const tokenA = buildSheetQuotaUser(longSheetId);
+        const tokenB = buildSheetQuotaUser(longSheetId);
+        const tokenOther = buildSheetQuotaUser('1VQy-fe2XAwF3wW32oXm9LmeStuVUrQIcREEWIq24zIA');
+
+        expect(tokenA).toBe(tokenB);
+        expect(tokenA.length).toBeLessThanOrEqual(40);
+        expect(tokenA).not.toBe(tokenOther);
+    });
+
+    it('should attach quotaUser to both spreadsheets.get and spreadsheets.values.batchGet', async () => {
+        const sheetId = '10PYYVlS1OU8fkoFrotMzyhlQ5O-dJzAtrnz5Sp7tn8g';
+        const expectedQuotaUser = buildSheetQuotaUser(sheetId);
+        const mockGet = jest.fn().mockResolvedValue({
+            data: {
+                properties: { title: 'Test Sheet' },
+                sheets: [{ properties: { title: 'Tab1', hidden: false } }]
+            }
+        });
+        const mockBatchGet = jest.fn().mockResolvedValue({
+            data: {
+                valueRanges: [{ range: "'Tab1'!A1:Z10", values: [['Hello', 'World']] }]
+            }
+        });
+        const mockSheetsClient = {
+            spreadsheets: {
+                get: mockGet,
+                values: { batchGet: mockBatchGet }
+            }
+        };
+
+        const result = await getSheetData(sheetId, undefined, 'fake-api-key', mockSheetsClient);
+
+        expect(mockGet).toHaveBeenCalledWith({
+            spreadsheetId: sheetId,
+            key: 'fake-api-key',
+            quotaUser: expectedQuotaUser
+        });
+        expect(mockBatchGet).toHaveBeenCalledWith({
+            spreadsheetId: sheetId,
+            key: 'fake-api-key',
+            quotaUser: expectedQuotaUser,
+            ranges: ['Tab1'],
+            majorDimension: 'ROWS'
+        });
+        expect(result).toEqual({
+            title: 'Test Sheet',
+            sheetData: { Tab1: [['Hello', 'World']] }
+        });
     });
 });

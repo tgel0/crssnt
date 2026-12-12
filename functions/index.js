@@ -43,7 +43,7 @@ function sendProblemResponse(response, statusCode, problemOptions) {
  * @param {number} [functionDefinedItemLimit=50] The default maximum number of items to include in the feed.
  * @param {number} [functionDefinedCharLimit=500] The default character limit for item descriptions.
  * @param {boolean} [isPreviewContext=false] If true, applies settings suitable for a preview (e.g., shorter cache).
- * @param {number} [cacheTimeSeconds=300] The public cache time in seconds for the response.
+ * @param {number} [cacheTimeSeconds=900] The shared CDN cache time (s-maxage) in seconds for the response.
  * @returns {Promise<void>} A promise that resolves when the response has been sent.
  */
 async function handleSheetRequest(
@@ -53,7 +53,7 @@ async function handleSheetRequest(
   functionDefinedItemLimit = 50,
   functionDefinedCharLimit = 500,
   isPreviewContext = false,
-  cacheTimeSeconds = 300
+  cacheTimeSeconds = 900
 ) {
 
   const pathParts = request.path.split("/");
@@ -150,7 +150,8 @@ async function handleSheetRequest(
         contentType = 'application/rss+xml; charset=utf8';
     }
 
-    response.set('Cache-Control', `public, max-age=${cacheTimeSeconds}, s-maxage=${cacheTimeSeconds}, stale-while-revalidate=60, stale-if-error=3600`);
+    const browserCacheSeconds = isPreviewContext ? cacheTimeSeconds : Math.min(120, cacheTimeSeconds);
+    response.set('Cache-Control', `public, max-age=${browserCacheSeconds}, s-maxage=${cacheTimeSeconds}, stale-while-revalidate=300, stale-if-error=3600`);
     return response.status(200).contentType(contentType).send(feedOutput);
 
   } catch (err) {
@@ -372,7 +373,7 @@ async function handleUrlRequest(
         contentType = 'application/feed+json; charset=utf8';
     }
 
-      response.set('Cache-Control', 'public, max-age=300, s-maxage=300, stale-while-revalidate=60, stale-if-error=3600');
+      response.set('Cache-Control', 'public, max-age=120, s-maxage=300, stale-while-revalidate=300, stale-if-error=3600');
       return response.status(200).contentType(contentType).send(feedOutput);
 
   } catch (err) {
@@ -419,7 +420,7 @@ exports.previewFunctionV2 = onRequest(
 );
 
 exports.sheetToRSS = onRequest(
-  { cors: true, secrets: ["SHEETS_API_KEY", "BLOCKED_SHEET_IDS"], cpu: 0.167, concurrency: 1 },
+  { cors: true, secrets: ["SHEETS_API_KEY", "BLOCKED_SHEET_IDS"], cpu: 1, concurrency: 6 },
   (request, response) => handleSheetRequest(request, response, 'rss', 50, 500)
 );
 
