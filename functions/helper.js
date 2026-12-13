@@ -304,6 +304,134 @@ function sortFeedItems(itemsData) {
 }
 
 /**
+ * Sleeps for the specified duration in milliseconds.
+ *
+ * @param {number} ms Delay duration in ms.
+ * @returns {Promise<void>}
+ */
+function delayMs(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+/**
+ * Creates an in-memory per-instance token bucket rate limiter to pace upstream API calls
+ * and avoid triggering per-container/IP quota bursts under concurrent requests.
+ *
+ * @param {object} [options] Rate limiter options.
+ * @param {number} [options.tokensPerMinute=52] Sustained token refill rate per minute.
+ * @param {number} [options.maxBurst=10] Maximum initial burst tokens.
+ * @param {number} [options.maxWaitMs=6000] Maximum time in ms a caller will wait for a token.
+ * @param {Function} [options.nowFn=Date.now] Clock function returning epoch ms.
+ * @param {Function} [options.sleepFn=delayMs] Async sleep function.
+ * @returns {{ acquire: () => Promise<number>, reset: () => void }}
+ */
+function createTokenBucket({
+    tokensPerMinute = 52,
+    maxBurst = 10,
+    maxWaitMs = 6000,
+    nowFn = Date.now,
+    sleepFn = delayMs
+} = {}) {
+    const refillPerMs = tokensPerMinute / 60000;
+    let tokens = maxBurst;
+    let lastRefillMs = nowFn();
+
+    async function acquire() {
+        const now = nowFn();
+        const elapsedMs = Math.max(0, now - lastRefillMs);
+        if (elapsedMs > 0) {
+            tokens = Math.min(maxBurst, tokens + elapsedMs * refillPerMs);
+            lastRefillMs = now;
+        }
+
+        if (tokens >= 1) {
+            tokens -= 1;
+            return 0;
+        }
+
+        const waitMs = Math.ceil((1 - tokens) / refillPerMs);
+        if (waitMs > maxWaitMs) {
+            // Fail-open above maxWaitMs to prevent stacking near Cloud Run's 30s timeout.
+            return 0;
+        }
+
+        tokens -= 1;
+        await sleepFn(waitMs);
+        return waitMs;
+    }
+
+    function reset() {
+        tokens = maxBurst;
+        lastRefillMs = nowFn();
+    }
+
+    return { acquire, reset };
+}
+
+const defaultSheetsRateLimiter = createTokenBucket({
+    tokensPerMinute: 52,
+    maxBurst: 10,
+    maxWaitMs: 6000
+});
+
+/**
+ * Returns true if an error represents a Google Sheets 429 quota/rate-limit error.
+ *
+ * @param {unknown} err Caught error object.
+ * @returns {boolean}
+ */
+function isSheetsQuotaError(err) {
+    if (!err || typeof err !== 'object') return false;
+    return (
+        err.code === 429 ||
+        err.status === 429 ||
+        (err.response && err.response.status === 429) ||
+        (typeof err.message === 'string' && err.message.includes('Quota exceeded'))
+    );
+}
+
+/**
+ * Executes a Google Sheets read call through the per-instance token bucket pacer,
+ * retrying transient 429 quota errors with bounded jittered backoff.
+ *
+ * @param {Function} callFn Zero-arg async function invoking the Sheets API.
+ * @param {object} [options] Pacing and retry configuration.
+ * @param {{ acquire: () => Promise<number> }} [options.rateLimiter] Token bucket instance.
+ * @param {number[]} [options.retryDelaysMs=[1500, 3000]] Base backoff delays per retry.
+ * @param {number} [options.jitterMaxMs=500] Upper bound for additive random jitter in ms.
+ * @param {Function} [options.sleepFn=delayMs] Async sleep function.
+ * @param {Function} [options.randomFn=Math.random] Random generator in [0, 1).
+ * @returns {Promise<any>}
+ */
+async function executeSheetsReadWithRetry(
+    callFn,
+    {
+        rateLimiter = defaultSheetsRateLimiter,
+        retryDelaysMs = [1500, 3000],
+        jitterMaxMs = 500,
+        sleepFn = delayMs,
+        randomFn = Math.random
+    } = {}
+) {
+    const maxAttempts = 1 + retryDelaysMs.length;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        if (rateLimiter) {
+            await rateLimiter.acquire();
+        }
+        try {
+            return await callFn();
+        } catch (err) {
+            if (!isSheetsQuotaError(err) || attempt >= retryDelaysMs.length) {
+                throw err;
+            }
+            const baseDelay = retryDelaysMs[attempt];
+            const jitter = Math.floor(randomFn() * jitterMaxMs);
+            await sleepFn(baseDelay + jitter);
+        }
+    }
+}
+
+/**
  * Builds a deterministic <= 40-char quotaUser token for Google Sheets API requests.
  * Standard Google Sheet IDs are ~44 chars, exceeding the API's 40-char quotaUser limit.
  *
@@ -315,10 +443,35 @@ function buildSheetQuotaUser(sheetID) {
 }
 
 // --- Google Sheet Fetching ---
-async function getSheetData(sheetID, sheetNames, apiKey, sheetsClient = sheets) {
+async function getSheetData(sheetID, sheetNames, apiKey, sheetsClientOrOptions = sheets) {
+    const isCustomOptions =
+        sheetsClientOrOptions &&
+        typeof sheetsClientOrOptions === 'object' &&
+        !sheetsClientOrOptions.spreadsheets;
+    const sheetsClient = isCustomOptions
+        ? (sheetsClientOrOptions.sheetsClient || sheets)
+        : (sheetsClientOrOptions || sheets);
+    const retryOptions = isCustomOptions
+        ? {
+            rateLimiter: sheetsClientOrOptions.rateLimiter !== undefined
+                ? sheetsClientOrOptions.rateLimiter
+                : defaultSheetsRateLimiter,
+            retryDelaysMs: sheetsClientOrOptions.retryDelaysMs,
+            jitterMaxMs: sheetsClientOrOptions.jitterMaxMs,
+            sleepFn: sheetsClientOrOptions.sleepFn,
+            randomFn: sheetsClientOrOptions.randomFn
+        }
+        : { rateLimiter: defaultSheetsRateLimiter };
+
+    // Filter out undefined keys so executeSheetsReadWithRetry keeps its default options
+    Object.keys(retryOptions).forEach(k => retryOptions[k] === undefined && delete retryOptions[k]);
+
     const quotaUser = buildSheetQuotaUser(sheetID);
     const metaRequest = { spreadsheetId: sheetID, key: apiKey, quotaUser };
-    const spreadsheetMeta = (await sheetsClient.spreadsheets.get(metaRequest)).data;
+    const spreadsheetMeta = (await executeSheetsReadWithRetry(
+        () => sheetsClient.spreadsheets.get(metaRequest),
+        retryOptions
+    )).data;
     const sheetTitle = spreadsheetMeta.properties.title;
     let targetSheetNames = [];
 
@@ -335,7 +488,10 @@ async function getSheetData(sheetID, sheetNames, apiKey, sheetsClient = sheets) 
 
     const ranges = targetSheetNames.map(name => name); // Sheet names are valid ranges
     const valuesRequest = { spreadsheetId: sheetID, key: apiKey, quotaUser, ranges: ranges, majorDimension: 'ROWS' };
-    const batchGetResponse = (await sheetsClient.spreadsheets.values.batchGet(valuesRequest)).data;
+    const batchGetResponse = (await executeSheetsReadWithRetry(
+        () => sheetsClient.spreadsheets.values.batchGet(valuesRequest),
+        retryOptions
+    )).data;
     
     const sheetData = {}; // Store data keyed by sheet name
     if (batchGetResponse.valueRanges) {
@@ -1290,5 +1446,6 @@ module.exports = {
     generateJsonFeedObject, generateMarkdown, generateBlockedFeedPlaceholder, parseDateString,
     escapeMarkdown, escapeXmlMinimal, resolveCharLimit, buildProblemDetails,
     validateSafeHttpUrl, assertPublicHost, isPrivateOrDisallowedIp, setDnsLookup, wrapCdata,
-    buildSheetQuotaUser
+    buildSheetQuotaUser, createTokenBucket, isSheetsQuotaError, executeSheetsReadWithRetry,
+    defaultSheetsRateLimiter
 };

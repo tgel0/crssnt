@@ -20,7 +20,11 @@ const {
     resolveCharLimit,
     buildProblemDetails,
     getSheetData,
-    buildSheetQuotaUser
+    buildSheetQuotaUser,
+    createTokenBucket,
+    isSheetsQuotaError,
+    executeSheetsReadWithRetry,
+    defaultSheetsRateLimiter
 } = require('./helper');
 const { formatISO, parseISO } = require('date-fns');
 
@@ -1242,6 +1246,140 @@ describe('getSheetData quotaUser support (Option B)', () => {
         expect(result).toEqual({
             title: 'Test Sheet',
             sheetData: { Tab1: [['Hello', 'World']] }
+        });
+    });
+});
+
+describe('Sheets API Token Bucket Pacer & 429 Jittered Retry', () => {
+    beforeEach(() => {
+        defaultSheetsRateLimiter.reset();
+    });
+
+    it('should allow initial burst up to maxBurst and pace subsequent acquisitions', async () => {
+        let nowMs = 10000;
+        const sleeps = [];
+        const bucket = createTokenBucket({
+            tokensPerMinute: 60, // 1 token per 1000ms
+            maxBurst: 2,
+            maxWaitMs: 5000,
+            nowFn: () => nowMs,
+            sleepFn: async (ms) => { sleeps.push(ms); }
+        });
+
+        expect(await bucket.acquire()).toBe(0); // 2 -> 1
+        expect(await bucket.acquire()).toBe(0); // 1 -> 0
+        expect(await bucket.acquire()).toBe(1000); // 0 -> -1, wait 1000ms
+        expect(await bucket.acquire()).toBe(2000); // -1 -> -2, wait 2000ms
+        expect(sleeps).toEqual([1000, 2000]);
+
+        // Advance clock by 4000ms -> -2 + 4 = +2 (capped at maxBurst=2)
+        nowMs += 4000;
+        expect(await bucket.acquire()).toBe(0);
+    });
+
+    it('should fail-open when waitMs exceeds maxWaitMs', async () => {
+        const sleeps = [];
+        const bucket = createTokenBucket({
+            tokensPerMinute: 60,
+            maxBurst: 1,
+            maxWaitMs: 1500,
+            nowFn: () => 0,
+            sleepFn: async (ms) => { sleeps.push(ms); }
+        });
+
+        expect(await bucket.acquire()).toBe(0);    // 1 -> 0
+        expect(await bucket.acquire()).toBe(1000); // 0 -> -1 (<= 1500ms)
+        expect(await bucket.acquire()).toBe(0);    // would be 2000ms > 1500ms -> fail-open
+        expect(sleeps).toEqual([1000]);
+    });
+
+    it('should retry transient 429 quota errors with jittered backoff and succeed', async () => {
+        const sleeps = [];
+        const rateLimiter = { acquire: jest.fn().mockResolvedValue(0) };
+        const quotaErr = Object.assign(new Error('Quota exceeded'), { status: 429 });
+        const callFn = jest.fn()
+            .mockRejectedValueOnce(quotaErr)
+            .mockResolvedValueOnce({ ok: true });
+
+        const res = await executeSheetsReadWithRetry(callFn, {
+            rateLimiter,
+            retryDelaysMs: [1500, 3000],
+            jitterMaxMs: 500,
+            sleepFn: async (ms) => { sleeps.push(ms); },
+            randomFn: () => 0.5
+        });
+
+        expect(res).toEqual({ ok: true });
+        expect(callFn).toHaveBeenCalledTimes(2);
+        expect(rateLimiter.acquire).toHaveBeenCalledTimes(2);
+        expect(sleeps).toEqual([1750]); // 1500 + floor(0.5 * 500)
+    });
+
+    it('should not retry non-429 errors and should rethrow after exhausting 429 retries', async () => {
+        const sleeps = [];
+        const notFoundErr = Object.assign(new Error('Requested entity was not found'), { code: 404 });
+        const callNotFound = jest.fn().mockRejectedValue(notFoundErr);
+
+        await expect(
+            executeSheetsReadWithRetry(callNotFound, {
+                rateLimiter: null,
+                retryDelaysMs: [1500, 3000],
+                sleepFn: async (ms) => { sleeps.push(ms); }
+            })
+        ).rejects.toThrow(/Requested entity/);
+        expect(callNotFound).toHaveBeenCalledTimes(1);
+        expect(sleeps).toEqual([]);
+
+        const quotaErr = Object.assign(new Error('Quota exceeded'), { code: 429 });
+        const callAlways429 = jest.fn().mockRejectedValue(quotaErr);
+
+        await expect(
+            executeSheetsReadWithRetry(callAlways429, {
+                rateLimiter: null,
+                retryDelaysMs: [100, 200],
+                jitterMaxMs: 100,
+                sleepFn: async (ms) => { sleeps.push(ms); },
+                randomFn: () => 0
+            })
+        ).rejects.toThrow(/Quota exceeded/);
+        expect(callAlways429).toHaveBeenCalledTimes(3);
+        expect(sleeps).toEqual([100, 200]);
+    });
+
+    it('should recover from transient 429 inside getSheetData across get and batchGet', async () => {
+        const quotaErr = Object.assign(new Error('Quota exceeded for quota metric'), { code: 429 });
+        const mockGet = jest.fn()
+            .mockRejectedValueOnce(quotaErr)
+            .mockResolvedValueOnce({
+                data: {
+                    properties: { title: 'Recovered Sheet' },
+                    sheets: [{ properties: { title: 'Tab1', hidden: false } }]
+                }
+            });
+        const mockBatchGet = jest.fn()
+            .mockRejectedValueOnce(quotaErr)
+            .mockResolvedValueOnce({
+                data: {
+                    valueRanges: [{ range: "'Tab1'!A1:Z10", values: [['Row1']] }]
+                }
+            });
+
+        const sleeps = [];
+        const result = await getSheetData('10PYYVlS1OU8fkoFrotMzyhlQ5O-dJzAtrnz5Sp7tn8g', undefined, 'fake-key', {
+            sheetsClient: { spreadsheets: { get: mockGet, values: { batchGet: mockBatchGet } } },
+            rateLimiter: { acquire: jest.fn().mockResolvedValue(0) },
+            retryDelaysMs: [50, 100],
+            jitterMaxMs: 10,
+            sleepFn: async (ms) => { sleeps.push(ms); },
+            randomFn: () => 0
+        });
+
+        expect(mockGet).toHaveBeenCalledTimes(2);
+        expect(mockBatchGet).toHaveBeenCalledTimes(2);
+        expect(sleeps).toEqual([50, 50]);
+        expect(result).toEqual({
+            title: 'Recovered Sheet',
+            sheetData: { Tab1: [['Row1']] }
         });
     });
 });
