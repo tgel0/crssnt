@@ -3,6 +3,8 @@ name: CI
 on:
   push:
     branches: [ master ]
+  pull_request:
+    branches: [ master ]
 
 env:
   RESOURCE_DIR: functions
@@ -26,6 +28,10 @@ jobs:
         run: npm ci --no-audit
         working-directory: ${{ env.RESOURCE_DIR }}
         
+      - name: Run Lint
+        run: npm run lint
+        working-directory: ${{ env.RESOURCE_DIR }}
+
       - name: Run Tests
         run: npm test
         working-directory: ${{ env.RESOURCE_DIR }}
@@ -75,6 +81,7 @@ jobs:
   deploy:
     name: Deploy Firebase Functions
     needs: build
+    if: github.ref == 'refs/heads/master' && github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Repo

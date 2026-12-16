@@ -801,7 +801,12 @@ describe('SSRF Protection, Timeouts, Redirects & Body Size Caps (Phase 0.2)', ()
             'http://[fe80::1]/feed.xml',
             'http://[fc00::1]/feed.xml',
             'http://[::ffff:127.0.0.1]/feed.xml',
-            'http://[::ffff:169.254.169.254]/feed.xml'
+            'http://[::ffff:169.254.169.254]/feed.xml',
+            'http://2130706433/feed.xml',
+            'http://0x7f000001/feed.xml',
+            'http://0177.0.0.1/feed.xml',
+            'http://127.1/feed.xml',
+            'http://2852039166/latest/meta-data/'
         ])('should reject unsafe URL: %s', (unsafeUrl) => {
             expect(() => validateSafeHttpUrl(unsafeUrl)).toThrow();
         });

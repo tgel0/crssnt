@@ -1,0 +1,28 @@
+{
+	"$schema": "https://biomejs.dev/schemas/2.6.11/schema.json",
+	"files": {
+		"includes": ["**/*.js", "!**/node_modules/**"]
+	},
+	"formatter": {
+		"enabled": false
+	},
+	"linter": {
+		"enabled": true,
+		"rules": {
+			"preset": "recommended"
+		}
+	},
+	"javascript": {
+		"globals": [
+			"describe",
+			"it",
+			"test",
+			"expect",
+			"beforeAll",
+			"afterAll",
+			"beforeEach",
+			"afterEach",
+			"jest"
+		]
+	}
+}

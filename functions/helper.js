@@ -464,7 +464,9 @@ async function getSheetData(sheetID, sheetNames, apiKey, sheetsClientOrOptions =
         : { rateLimiter: defaultSheetsRateLimiter };
 
     // Filter out undefined keys so executeSheetsReadWithRetry keeps its default options
-    Object.keys(retryOptions).forEach(k => retryOptions[k] === undefined && delete retryOptions[k]);
+    for (const k of Object.keys(retryOptions)) {
+        if (retryOptions[k] === undefined) delete retryOptions[k];
+    }
 
     const quotaUser = buildSheetQuotaUser(sheetID);
     const metaRequest = { spreadsheetId: sheetID, key: apiKey, quotaUser };
@@ -1223,7 +1225,9 @@ function generateJsonFeedObject(feedData, groupByFeedInternal = false, multipleS
                  jsonItem._source_feed.url = item.sourceInfo.url;
             }
         }
-        Object.keys(jsonItem).forEach(key => jsonItem[key] === undefined && delete jsonItem[key]);
+        for (const key of Object.keys(jsonItem)) {
+            if (jsonItem[key] === undefined) delete jsonItem[key];
+        }
         return jsonItem;
     };
 
@@ -1245,7 +1249,9 @@ function generateJsonFeedObject(feedData, groupByFeedInternal = false, multipleS
         jsonFeed._crssnt_failed_sources = metadata.failedSources;
     }
     
-    Object.keys(jsonFeed).forEach(key => jsonFeed[key] === undefined && delete jsonFeed[key]);
+    for (const key of Object.keys(jsonFeed)) {
+        if (jsonFeed[key] === undefined) delete jsonFeed[key];
+    }
     return jsonFeed;
 }
 
@@ -1339,10 +1345,14 @@ function generateMarkdown(feedData, groupByFeedInternal = false, multipleSources
            for (const sourceKey in groupedItems) {
                const group = groupedItems[sourceKey];
                md += `## From: ${escapeMarkdown(group.title)} ([${escapeMarkdown(group.url)}](${escapeMarkdown(group.url)}))\n\n`;
-               group.items.forEach(item => md += renderMarkdownItem(item)); 
+               for (const item of group.items) {
+                   md += renderMarkdownItem(item);
+               }
            }
        } else {
-           items.forEach(item => md += renderMarkdownItem(item)); 
+           for (const item of items) {
+               md += renderMarkdownItem(item);
+           }
        }
    }
    return md;

@@ -1,6 +1,5 @@
 const { onRequest } = require("firebase-functions/v2/https");
 const { setGlobalOptions } = require("firebase-functions/v2");
-const { initializeApp } = require("firebase-admin/app");
 
 const feedUtils = require('./helper.js');
 
@@ -12,8 +11,6 @@ setGlobalOptions({
 const api_key_2nd_gen = process.env.SHEETS_API_KEY;
 const BLOCKED_SHEET_IDS_STRING = process.env.BLOCKED_SHEET_IDS || "";
 const BLOCKED_SHEET_IDS = new Set(BLOCKED_SHEET_IDS_STRING.split(',').map(id => id.trim()).filter(id => id));
-
-initializeApp();
 
 /**
  * Sends an RFC 9457 Problem Details JSON response.
