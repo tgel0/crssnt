@@ -1213,44 +1213,67 @@ describe('getSheetData quotaUser support (Option B)', () => {
         expect(tokenA).not.toBe(tokenOther);
     });
 
-    it('should attach quotaUser to both spreadsheets.get and spreadsheets.values.batchGet', async () => {
+    it('should attach quotaUser, fields mask, and URL-encoded tab ranges via native fetch', async () => {
         const sheetId = '10PYYVlS1OU8fkoFrotMzyhlQ5O-dJzAtrnz5Sp7tn8g';
         const expectedQuotaUser = buildSheetQuotaUser(sheetId);
-        const mockGet = jest.fn().mockResolvedValue({
-            data: {
-                properties: { title: 'Test Sheet' },
-                sheets: [{ properties: { title: 'Tab1', hidden: false } }]
-            }
-        });
-        const mockBatchGet = jest.fn().mockResolvedValue({
-            data: {
-                valueRanges: [{ range: "'Tab1'!A1:Z10", values: [['Hello', 'World']] }]
-            }
-        });
-        const mockSheetsClient = {
-            spreadsheets: {
-                get: mockGet,
-                values: { batchGet: mockBatchGet }
-            }
-        };
+        const mockFetch = jest.fn()
+            .mockResolvedValueOnce({
+                ok: true,
+                json: async () => ({
+                    properties: { title: 'Test Sheet' },
+                    sheets: [{ properties: { title: "Bob's Tab & News", hidden: false } }]
+                })
+            })
+            .mockResolvedValueOnce({
+                ok: true,
+                json: async () => ({
+                    valueRanges: [{ range: "'Bob''s Tab & News'!A1:Z10", values: [['Hello', 'World']] }]
+                })
+            });
 
-        const result = await getSheetData(sheetId, undefined, 'fake-api-key', mockSheetsClient);
+        const result = await getSheetData(sheetId, undefined, 'fake-api-key', {
+            fetchFn: mockFetch,
+            rateLimiter: { acquire: jest.fn().mockResolvedValue(0) }
+        });
 
-        expect(mockGet).toHaveBeenCalledWith({
-            spreadsheetId: sheetId,
-            key: 'fake-api-key',
-            quotaUser: expectedQuotaUser
-        });
-        expect(mockBatchGet).toHaveBeenCalledWith({
-            spreadsheetId: sheetId,
-            key: 'fake-api-key',
-            quotaUser: expectedQuotaUser,
-            ranges: ['Tab1'],
-            majorDimension: 'ROWS'
-        });
+        expect(mockFetch).toHaveBeenCalledTimes(2);
+        const metaUrl = new URL(mockFetch.mock.calls[0][0]);
+        expect(metaUrl.pathname).toBe(`/v4/spreadsheets/${sheetId}`);
+        expect(metaUrl.searchParams.get('key')).toBe('fake-api-key');
+        expect(metaUrl.searchParams.get('quotaUser')).toBe(expectedQuotaUser);
+        expect(metaUrl.searchParams.get('fields')).toBe('properties.title,sheets.properties(title,hidden)');
+
+        const valuesUrl = new URL(mockFetch.mock.calls[1][0]);
+        expect(valuesUrl.pathname).toBe(`/v4/spreadsheets/${sheetId}/values:batchGet`);
+        expect(valuesUrl.searchParams.get('quotaUser')).toBe(expectedQuotaUser);
+        expect(valuesUrl.searchParams.get('majorDimension')).toBe('ROWS');
+        expect(valuesUrl.searchParams.getAll('ranges')).toEqual(["Bob's Tab & News"]);
+
         expect(result).toEqual({
             title: 'Test Sheet',
-            sheetData: { Tab1: [['Hello', 'World']] }
+            sheetData: { "Bob's Tab & News": [['Hello', 'World']] }
+        });
+    });
+
+    it('should map Google Sheets REST API 404/403/400 error payloads with .code and .status', async () => {
+        const mockFetch = jest.fn().mockResolvedValueOnce({
+            ok: false,
+            status: 404,
+            statusText: 'Not Found',
+            text: async () => JSON.stringify({
+                error: { code: 404, message: 'Requested entity was not found.', status: 'NOT_FOUND' }
+            })
+        });
+
+        await expect(
+            getSheetData('MISSING_SHEET', undefined, 'fake-api-key', {
+                fetchFn: mockFetch,
+                rateLimiter: null
+            })
+        ).rejects.toMatchObject({
+            message: 'Requested entity was not found.',
+            code: 404,
+            status: 404
         });
     });
 });
@@ -1352,26 +1375,34 @@ describe('Sheets API Token Bucket Pacer & 429 Jittered Retry', () => {
     });
 
     it('should recover from transient 429 inside getSheetData across get and batchGet', async () => {
-        const quotaErr = Object.assign(new Error('Quota exceeded for quota metric'), { code: 429 });
-        const mockGet = jest.fn()
-            .mockRejectedValueOnce(quotaErr)
+        const quotaResponse = {
+            ok: false,
+            status: 429,
+            statusText: 'Too Many Requests',
+            text: async () => JSON.stringify({
+                error: { code: 429, message: 'Quota exceeded for quota metric', status: 'RESOURCE_EXHAUSTED' }
+            })
+        };
+        const mockFetch = jest.fn()
+            .mockResolvedValueOnce(quotaResponse)
             .mockResolvedValueOnce({
-                data: {
+                ok: true,
+                json: async () => ({
                     properties: { title: 'Recovered Sheet' },
                     sheets: [{ properties: { title: 'Tab1', hidden: false } }]
-                }
-            });
-        const mockBatchGet = jest.fn()
-            .mockRejectedValueOnce(quotaErr)
+                })
+            })
+            .mockResolvedValueOnce(quotaResponse)
             .mockResolvedValueOnce({
-                data: {
+                ok: true,
+                json: async () => ({
                     valueRanges: [{ range: "'Tab1'!A1:Z10", values: [['Row1']] }]
-                }
+                })
             });
 
         const sleeps = [];
         const result = await getSheetData('10PYYVlS1OU8fkoFrotMzyhlQ5O-dJzAtrnz5Sp7tn8g', undefined, 'fake-key', {
-            sheetsClient: { spreadsheets: { get: mockGet, values: { batchGet: mockBatchGet } } },
+            fetchFn: mockFetch,
             rateLimiter: { acquire: jest.fn().mockResolvedValue(0) },
             retryDelaysMs: [50, 100],
             jitterMaxMs: 10,
@@ -1379,8 +1410,7 @@ describe('Sheets API Token Bucket Pacer & 429 Jittered Retry', () => {
             randomFn: () => 0
         });
 
-        expect(mockGet).toHaveBeenCalledTimes(2);
-        expect(mockBatchGet).toHaveBeenCalledTimes(2);
+        expect(mockFetch).toHaveBeenCalledTimes(4);
         expect(sleeps).toEqual([50, 50]);
         expect(result).toEqual({
             title: 'Recovered Sheet',

@@ -1,8 +1,6 @@
 const crypto = require('crypto');
 const dns = require('dns');
 const net = require('net');
-const { google } = require('googleapis');
-const sheets = google.sheets('v4');
 const { parseISO, isValid, formatISO } = require('date-fns');
 const cheerio = require('cheerio'); 
 
@@ -442,45 +440,81 @@ function buildSheetQuotaUser(sheetID) {
     return crypto.createHash('sha256').update(String(sheetID || '')).digest('hex').slice(0, 32);
 }
 
-// --- Google Sheet Fetching ---
-async function getSheetData(sheetID, sheetNames, apiKey, sheetsClientOrOptions = sheets) {
-    const isCustomOptions =
-        sheetsClientOrOptions &&
-        typeof sheetsClientOrOptions === 'object' &&
-        !sheetsClientOrOptions.spreadsheets;
-    const sheetsClient = isCustomOptions
-        ? (sheetsClientOrOptions.sheetsClient || sheets)
-        : (sheetsClientOrOptions || sheets);
-    const retryOptions = isCustomOptions
-        ? {
-            rateLimiter: sheetsClientOrOptions.rateLimiter !== undefined
-                ? sheetsClientOrOptions.rateLimiter
-                : defaultSheetsRateLimiter,
-            retryDelaysMs: sheetsClientOrOptions.retryDelaysMs,
-            jitterMaxMs: sheetsClientOrOptions.jitterMaxMs,
-            sleepFn: sheetsClientOrOptions.sleepFn,
-            randomFn: sheetsClientOrOptions.randomFn
-        }
-        : { rateLimiter: defaultSheetsRateLimiter };
+const SHEETS_API_BASE_URL = 'https://sheets.googleapis.com/v4/spreadsheets';
+const SHEETS_META_FIELDS = 'properties.title,sheets.properties(title,hidden)';
 
-    // Filter out undefined keys so executeSheetsReadWithRetry keeps its default options
+/**
+ * Fetches JSON from the Google Sheets REST API v4, mapping error payloads to
+ * Error objects with `.code` and `.status` matching googleapis/gaxios conventions.
+ *
+ * @param {string} url Fully constructed Google Sheets API URL.
+ * @param {object} [options] Fetch options.
+ * @param {Function} [options.fetchFn=global.fetch] Fetch implementation.
+ * @param {number} [options.timeoutMs=15000] Request timeout in ms.
+ * @returns {Promise<object>} Parsed JSON payload.
+ */
+async function fetchSheetsApiJson(url, { fetchFn = global.fetch, timeoutMs = 15000 } = {}) {
+    const response = await fetchFn(url, {
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(timeoutMs)
+    });
+
+    if (!response.ok) {
+        let errorPayload = null;
+        let rawText = '';
+        try {
+            rawText = typeof response.text === 'function' ? await response.text() : '';
+            if (rawText) errorPayload = JSON.parse(rawText);
+        } catch (_e) {
+            await cancelResponseBody(response);
+        }
+        const apiError = errorPayload && errorPayload.error ? errorPayload.error : null;
+        const message =
+            (apiError && apiError.message) ||
+            (rawText ? rawText.slice(0, 500) : '') ||
+            `Google Sheets API error: ${response.status} ${response.statusText || ''}`.trim();
+        const err = new Error(message);
+        err.code = (apiError && apiError.code) !== undefined ? apiError.code : response.status;
+        err.status = response.status;
+        throw err;
+    }
+
+    return response.json();
+}
+
+// --- Google Sheet Fetching ---
+async function getSheetData(sheetID, sheetNames, apiKey, options = {}) {
+    const opts = options && typeof options === 'object' ? options : {};
+    const fetchFn = opts.fetchFn || global.fetch;
+    const timeoutMs = opts.timeoutMs;
+    const retryOptions = {
+        rateLimiter: opts.rateLimiter !== undefined ? opts.rateLimiter : defaultSheetsRateLimiter,
+        retryDelaysMs: opts.retryDelaysMs,
+        jitterMaxMs: opts.jitterMaxMs,
+        sleepFn: opts.sleepFn,
+        randomFn: opts.randomFn
+    };
+
     for (const k of Object.keys(retryOptions)) {
         if (retryOptions[k] === undefined) delete retryOptions[k];
     }
 
     const quotaUser = buildSheetQuotaUser(sheetID);
-    const metaRequest = { spreadsheetId: sheetID, key: apiKey, quotaUser };
-    const spreadsheetMeta = (await executeSheetsReadWithRetry(
-        () => sheetsClient.spreadsheets.get(metaRequest),
+    const encodedSheetId = encodeURIComponent(String(sheetID));
+    const commonParams = `key=${encodeURIComponent(String(apiKey || ''))}&quotaUser=${encodeURIComponent(quotaUser)}`;
+    const metaUrl = `${SHEETS_API_BASE_URL}/${encodedSheetId}?${commonParams}&fields=${encodeURIComponent(SHEETS_META_FIELDS)}`;
+
+    const spreadsheetMeta = await executeSheetsReadWithRetry(
+        () => fetchSheetsApiJson(metaUrl, { fetchFn, timeoutMs }),
         retryOptions
-    )).data;
+    );
     const sheetTitle = spreadsheetMeta.properties.title;
     let targetSheetNames = [];
 
     // Determine which sheet names to target
     if (sheetNames === undefined || (Array.isArray(sheetNames) && sheetNames.length === 0)) {
         // If no specific names, find the first visible sheet or default to 'Sheet1'
-        const firstVisibleSheet = spreadsheetMeta.sheets.find(s => !s.properties.hidden);
+        const firstVisibleSheet = (spreadsheetMeta.sheets || []).find(s => !s.properties.hidden);
         targetSheetNames = firstVisibleSheet ? [firstVisibleSheet.properties.title] : ['Sheet1'];
     } else if (typeof sheetNames === 'string') {
         targetSheetNames = [sheetNames];
@@ -488,22 +522,23 @@ async function getSheetData(sheetID, sheetNames, apiKey, sheetsClientOrOptions =
         targetSheetNames = sheetNames;
     }
 
-    const ranges = targetSheetNames.map(name => name); // Sheet names are valid ranges
-    const valuesRequest = { spreadsheetId: sheetID, key: apiKey, quotaUser, ranges: ranges, majorDimension: 'ROWS' };
-    const batchGetResponse = (await executeSheetsReadWithRetry(
-        () => sheetsClient.spreadsheets.values.batchGet(valuesRequest),
+    const rangesQuery = targetSheetNames.map(name => `ranges=${encodeURIComponent(String(name))}`).join('&');
+    const valuesUrl = `${SHEETS_API_BASE_URL}/${encodedSheetId}/values:batchGet?${commonParams}&majorDimension=ROWS&${rangesQuery}`;
+    const batchGetResponse = await executeSheetsReadWithRetry(
+        () => fetchSheetsApiJson(valuesUrl, { fetchFn, timeoutMs }),
         retryOptions
-    )).data;
-    
+    );
+
     const sheetData = {}; // Store data keyed by sheet name
     if (batchGetResponse.valueRanges) {
-        batchGetResponse.valueRanges.forEach(valueRange => {
-            // Extract sheet name from the range string (e.g., "Sheet1!A1:Z1000" -> "Sheet1")
-            const rangeName = valueRange.range.split('!')[0].replace(/'/g, ''); // Remove single quotes if present
-            sheetData[rangeName] = valueRange.values || []; // Ensure empty array if no values
-        });
+        for (const valueRange of batchGetResponse.valueRanges) {
+            const bangIndex = valueRange.range.lastIndexOf('!');
+            const rawTab = bangIndex >= 0 ? valueRange.range.slice(0, bangIndex) : valueRange.range;
+            const rangeName = rawTab.replace(/^'|'$/g, '').replace(/''/g, "'");
+            sheetData[rangeName] = valueRange.values || [];
+        }
     }
-    return { title: sheetTitle, sheetData: sheetData };
+    return { title: sheetTitle, sheetData };
 }
 
 // --- Sheet Data Parsing ---
