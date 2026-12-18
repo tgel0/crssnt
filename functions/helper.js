@@ -1,7 +1,6 @@
 const crypto = require('crypto');
 const dns = require('dns');
 const net = require('net');
-const { parseISO, isValid, formatISO } = require('date-fns');
 const cheerio = require('cheerio'); 
 
 const DISALLOWED_HOSTNAMES = new Set([
@@ -267,20 +266,51 @@ function getCleanTextFromHtml(htmlContent) {
 }
   
 // --- Date Handling ---
+/**
+ * Returns true when the value is a valid Date instance.
+ *
+ * @param {unknown} date Candidate value.
+ * @returns {boolean}
+ */
+function isValid(date) {
+    return date instanceof Date && !Number.isNaN(date.getTime());
+}
+
+/**
+ * Formats a Date as an ISO 8601 UTC timestamp without fractional milliseconds
+ * (matching date-fns formatISO output).
+ *
+ * @param {Date} date Valid Date instance.
+ * @returns {string}
+ */
+function formatISO(date) {
+    return date.toISOString().replace(/\.\d{3}Z$/, 'Z');
+}
+
 function parseDateString(dateString) {
     if (!dateString || typeof dateString !== 'string') return null;
-    let parsedDate = null;
-    try {
-        // Attempt to parse as ISO 8601 first
-        parsedDate = parseISO(dateString);
-        if (isValid(parsedDate)) return parsedDate;
-    } catch (e) { /* ignore */ }
-    try {
-        // Fallback to generic Date constructor
-        parsedDate = new Date(dateString);
-        if (isValid(parsedDate)) return parsedDate;
-    } catch(e) { /* ignore */ }
-    return null;
+    const trimmed = dateString.trim();
+    if (!trimmed) return null;
+
+    // Support basic compact YYYYMMDD strings as well as ISO 8601 and RFC 1123/2822
+    const compactMatch = /^(\d{4})(\d{2})(\d{2})$/.exec(trimmed);
+    if (compactMatch) {
+        const y = Number(compactMatch[1]);
+        const m = Number(compactMatch[2]) - 1;
+        const d = Number(compactMatch[3]);
+        const compactDate = new Date(Date.UTC(y, m, d));
+        if (
+            compactDate.getUTCFullYear() === y &&
+            compactDate.getUTCMonth() === m &&
+            compactDate.getUTCDate() === d
+        ) {
+            return compactDate;
+        }
+        return null;
+    }
+
+    const parsedDate = new Date(trimmed);
+    return isValid(parsedDate) ? parsedDate : null;
 }
 
 function sortFeedItems(itemsData) {
@@ -389,6 +419,19 @@ function isSheetsQuotaError(err) {
 }
 
 /**
+ * Returns true if a Google Sheets API error is transient (429 quota or 500/502/503/504).
+ *
+ * @param {unknown} err Caught error object.
+ * @returns {boolean}
+ */
+function isSheetsRetryableError(err) {
+    if (isSheetsQuotaError(err)) return true;
+    if (!err || typeof err !== 'object') return false;
+    const status = err.status ?? err.code ?? (err.response && err.response.status);
+    return status === 500 || status === 502 || status === 503 || status === 504;
+}
+
+/**
  * Executes a Google Sheets read call through the per-instance token bucket pacer,
  * retrying transient 429 quota errors with bounded jittered backoff.
  *
@@ -419,7 +462,7 @@ async function executeSheetsReadWithRetry(
         try {
             return await callFn();
         } catch (err) {
-            if (!isSheetsQuotaError(err) || attempt >= retryDelaysMs.length) {
+            if (!isSheetsRetryableError(err) || attempt >= retryDelaysMs.length) {
                 throw err;
             }
             const baseDelay = retryDelaysMs[attempt];
@@ -1491,6 +1534,6 @@ module.exports = {
     generateJsonFeedObject, generateMarkdown, generateBlockedFeedPlaceholder, parseDateString,
     escapeMarkdown, escapeXmlMinimal, resolveCharLimit, buildProblemDetails,
     validateSafeHttpUrl, assertPublicHost, isPrivateOrDisallowedIp, setDnsLookup, wrapCdata,
-    buildSheetQuotaUser, createTokenBucket, isSheetsQuotaError, executeSheetsReadWithRetry,
-    defaultSheetsRateLimiter
+    buildSheetQuotaUser, createTokenBucket, isSheetsQuotaError, isSheetsRetryableError,
+    executeSheetsReadWithRetry, defaultSheetsRateLimiter, isValid, formatISO
 };

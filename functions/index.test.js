@@ -24,9 +24,11 @@ const {
     createTokenBucket,
     isSheetsQuotaError,
     executeSheetsReadWithRetry,
-    defaultSheetsRateLimiter
+    defaultSheetsRateLimiter,
+    isValid,
+    formatISO
 } = require('./helper');
-const { formatISO, parseISO } = require('date-fns');
+const parseISO = parseDateString;
 
 // Define a fixed point in time for mocking 'now'
 const MOCK_NOW_TIMESTAMP = new Date('2025-04-03T10:30:00.000Z').getTime();
@@ -1416,5 +1418,44 @@ describe('Sheets API Token Bucket Pacer & 429 Jittered Retry', () => {
             title: 'Recovered Sheet',
             sheetData: { Tab1: [['Row1']] }
         });
+    });
+
+    it('should retry transient 503 Sheets API errors with backoff', async () => {
+        const unavailableErr = Object.assign(new Error('The service is currently unavailable.'), { code: 503, status: 503 });
+        const callFn = jest.fn()
+            .mockRejectedValueOnce(unavailableErr)
+            .mockResolvedValueOnce({ properties: { title: 'Recovered' } });
+        const sleeps = [];
+
+        const res = await executeSheetsReadWithRetry(callFn, {
+            rateLimiter: null,
+            retryDelaysMs: [100, 200],
+            jitterMaxMs: 10,
+            sleepFn: async (ms) => { sleeps.push(ms); },
+            randomFn: () => 0
+        });
+
+        expect(res).toEqual({ properties: { title: 'Recovered' } });
+        expect(callFn).toHaveBeenCalledTimes(2);
+        expect(sleeps).toEqual([100]);
+    });
+});
+
+describe('Native Date Helpers (Phase 0.3c)', () => {
+    it('should parse ISO, RFC 1123, and compact YYYYMMDD dates and reject invalid inputs', () => {
+        expect(parseDateString('2025-04-02T09:00:00Z').toISOString()).toBe('2025-04-02T09:00:00.000Z');
+        expect(parseDateString('Wed, 02 Apr 2025 09:00:00 GMT').toISOString()).toBe('2025-04-02T09:00:00.000Z');
+        expect(parseDateString('20250402').toISOString()).toBe('2025-04-02T00:00:00.000Z');
+        expect(parseDateString('   ')).toBeNull();
+        expect(parseDateString('20250230')).toBeNull();
+        expect(parseDateString('not-a-date')).toBeNull();
+    });
+
+    it('should validate Date objects and format ISO UTC timestamps without fractional ms', () => {
+        const d = new Date('2025-04-03T10:30:00.123Z');
+        expect(isValid(d)).toBe(true);
+        expect(isValid(new Date('invalid'))).toBe(false);
+        expect(isValid('2025-04-03')).toBe(false);
+        expect(formatISO(d)).toBe('2025-04-03T10:30:00Z');
     });
 });

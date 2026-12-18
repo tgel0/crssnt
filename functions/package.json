@@ -21,7 +21,6 @@
   },
   "dependencies": {
     "cheerio": "^1.2.0",
-    "date-fns": "^4.1.0",
     "firebase-functions": "^7.2.5"
   },
   "devDependencies": {
