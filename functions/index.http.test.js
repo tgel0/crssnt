@@ -330,5 +330,48 @@ describe('HTTP Function Handlers (functions/index.js)', () => {
             const parsed = JSON.parse(jsonRes.body);
             expect(parsed.items[0].title).toBe('Breaking News');
         });
+
+        it('ingests a JSON Feed 1.1 source end-to-end via feedToAtom', async () => {
+            const originalFetch = global.fetch;
+            feedUtils.setDnsLookup(async () => [{ address: '93.184.216.34', family: 4 }]);
+            global.fetch = jest.fn().mockResolvedValueOnce({
+                ok: true,
+                status: 200,
+                headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'application/feed+json' : null) },
+                text: async () => JSON.stringify({
+                    version: 'https://jsonfeed.org/version/1.1',
+                    title: 'Live JSON Source',
+                    home_page_url: 'https://example.com',
+                    items: [
+                        {
+                            id: 'jf-1',
+                            url: 'https://example.com/post-1',
+                            title: 'JSON Feed Item',
+                            content_html: '<p>Hello Atom</p>',
+                            date_published: '2025-04-02T12:00:00Z'
+                        }
+                    ]
+                })
+            });
+
+            try {
+                const req = createMockRequest({
+                    path: '/v1/feed/atom/',
+                    url: '/v1/feed/atom/?url=https://example.com/feed.json',
+                    query: { url: 'https://example.com/feed.json' }
+                });
+                const res = createMockResponse();
+
+                await handlers.feedToAtom(req, res);
+
+                expect(res.statusCode).toBe(200);
+                expect(res.headers['content-type']).toBe('application/atom+xml; charset=utf8');
+                expect(res.body).toContain('<title>Live JSON Source</title>');
+                expect(res.body).toContain('<title type="html"><![CDATA[JSON Feed Item]]></title>');
+            } finally {
+                global.fetch = originalFetch;
+                feedUtils.setDnsLookup(null);
+            }
+        });
     });
 });

@@ -11,7 +11,10 @@ const {
     normalizeParsedFeed, 
     parseDateString,
     processMultipleUrls,
+    fetchSource,
     fetchUrlContent,
+    parseFeedSource,
+    finalizeSourceFeed,
     validateSafeHttpUrl,
     assertPublicHost,
     setDnsLookup,
@@ -1457,5 +1460,164 @@ describe('Native Date Helpers (Phase 0.3c)', () => {
         expect(isValid(new Date('invalid'))).toBe(false);
         expect(isValid('2025-04-03')).toBe(false);
         expect(formatISO(d)).toBe('2025-04-03T10:30:00Z');
+    });
+});
+
+describe('SourceAdapter Seam & JSON Feed 1.0/1.1 Adapter (Phase 0.3d)', () => {
+    let originalFetch;
+
+    beforeEach(() => {
+        originalFetch = global.fetch;
+        setDnsLookup(async () => [{ address: '93.184.216.34', family: 4 }]);
+    });
+
+    afterEach(() => {
+        global.fetch = originalFetch;
+        setDnsLookup(null);
+    });
+
+    it('fetchSource should return body, contentType, and finalUrl after redirects', async () => {
+        global.fetch = jest.fn()
+            .mockResolvedValueOnce({
+                ok: false,
+                status: 302,
+                headers: { get: (k) => (k.toLowerCase() === 'location' ? 'https://cdn.example.com/feed.json' : null) }
+            })
+            .mockResolvedValueOnce({
+                ok: true,
+                status: 200,
+                headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'application/feed+json; charset=utf-8' : null) },
+                text: async () => '{"version":"https://jsonfeed.org/version/1.1","title":"CDN Feed","items":[]}'
+            });
+
+        const source = await fetchSource('https://example.com/feed.json');
+        expect(source.finalUrl).toBe('https://cdn.example.com/feed.json');
+        expect(source.contentType).toBe('application/feed+json; charset=utf-8');
+        expect(source.body).toContain('"CDN Feed"');
+    });
+
+    it('parseFeedSource should parse JSON Feed 1.1 with BOM, item/char limits, and isLlmCompact HTML stripping', () => {
+        const jsonFeedBody = '\uFEFF  ' + JSON.stringify({
+            version: 'https://jsonfeed.org/version/1.1',
+            title: 'JSON Tech Blog',
+            home_page_url: 'https://json.example.com',
+            feed_url: 'https://json.example.com/feed.json',
+            description: 'Updates in JSON Feed',
+            language: 'en-US',
+            items: [
+                {
+                    id: 'item-old',
+                    url: 'https://json.example.com/old',
+                    title: 'Older Entry',
+                    summary: 'Older summary',
+                    date_modified: '2025-04-01T10:00:00Z'
+                },
+                {
+                    id: 'item-new',
+                    external_url: 'https://external.example.com/new',
+                    title: 'Newer Entry',
+                    content_html: '<p>Hello <b>JSON</b> world with extra text</p>',
+                    date_published: '2025-04-02T12:00:00Z'
+                }
+            ]
+        });
+
+        const parsed = parseFeedSource(
+            { body: jsonFeedBody, contentType: 'application/feed+json', finalUrl: 'https://json.example.com/feed.json' },
+            { sourceUrl: 'https://json.example.com/feed.json', itemLimit: 1, charLimit: 16, isLlmCompact: true }
+        );
+
+        expect(parsed.metadata.sourceType).toBe('jsonfeed');
+        expect(parsed.metadata.title).toBe('JSON Tech Blog');
+        expect(parsed.metadata.link).toBe('https://json.example.com');
+        expect(parsed.metadata.itemCountLimited).toBe(true);
+        expect(parsed.metadata.itemCharLimited).toBe(true);
+        expect(parsed.metadata.lastBuildDate.toISOString()).toBe('2025-04-02T12:00:00.000Z');
+        expect(parsed.items).toHaveLength(1);
+        expect(parsed.items[0].title).toBe('Newer Entry');
+        expect(parsed.items[0].link).toBe('https://external.example.com/new');
+        expect(parsed.items[0].isHtmlStripped).toBe(true);
+        expect(parsed.items[0].descriptionContent).toBe('Hello JSON world...');
+    });
+
+    it('parseFeedSource should support JSON Feed 1.0 and reject non-feed JSON as unknown', () => {
+        const v1 = parseFeedSource(
+            JSON.stringify({
+                version: 'https://jsonfeed.org/version/1',
+                title: 'JSON 1.0 Feed',
+                items: [{ id: 42, content_text: 'Plain text item', date_published: '2025-04-02T08:00:00Z' }]
+            }),
+            { sourceUrl: 'https://v1.example.com/feed.json' }
+        );
+        expect(v1.metadata.sourceType).toBe('jsonfeed');
+        expect(v1.items[0].id).toBe('42');
+        expect(v1.items[0].title).toBe('(Untitled)');
+        expect(v1.items[0].descriptionContent).toBe('Plain text item');
+
+        const nonFeed = parseFeedSource(
+            { body: '{"status":"ok","items":[]}', contentType: 'application/json' },
+            { sourceUrl: 'https://api.example.com/status.json' }
+        );
+        expect(nonFeed.metadata.sourceType).toBe('unknown');
+        expect(nonFeed.items).toEqual([]);
+    });
+
+    it('parseFeedSource should throw on malformed JSON and preserve XML RSS/Atom parsing', () => {
+        expect(() => parseFeedSource(
+            { body: '{not valid json', contentType: 'application/feed+json' },
+            { sourceUrl: 'https://broken.example.com/feed.json' }
+        )).toThrow(/Invalid JSON feed/);
+
+        const xmlParsed = parseFeedSource(
+            '<?xml version="1.0"?><rss version="2.0"><channel><title>XML Feed</title><item><title>XML Item</title><pubDate>Wed, 02 Apr 2025 09:00:00 GMT</pubDate></item></channel></rss>',
+            { sourceUrl: 'https://xml.example.com/rss.xml' }
+        );
+        expect(xmlParsed.metadata.sourceType).toBe('rss');
+        expect(xmlParsed.items).toHaveLength(1);
+        expect(xmlParsed.items[0].title).toBe('XML Item');
+    });
+
+    it('processMultipleUrls should merge mixed XML RSS and JSON Feed 1.1 sources and track invalid JSON failures', async () => {
+        const rssXml = '<?xml version="1.0"?><rss version="2.0"><channel><title>RSS Source</title><item><title>RSS Post</title><link>https://rss.example.com/1</link><pubDate>Wed, 02 Apr 2025 09:00:00 GMT</pubDate></item></channel></rss>';
+        const jsonFeed = JSON.stringify({
+            version: 'https://jsonfeed.org/version/1.1',
+            title: 'JSON Source',
+            items: [{ id: 'j1', title: 'JSON Post', url: 'https://json.example.com/1', date_published: '2025-04-02T11:00:00Z' }]
+        });
+
+        global.fetch = jest.fn(async (url) => {
+            if (url.includes('rss.xml')) {
+                return { ok: true, status: 200, headers: { get: () => 'application/rss+xml' }, text: async () => rssXml };
+            }
+            if (url.includes('feed.json')) {
+                return { ok: true, status: 200, headers: { get: () => 'application/feed+json' }, text: async () => jsonFeed };
+            }
+            return { ok: false, status: 404, statusText: 'Not Found', headers: { get: () => null } };
+        });
+
+        const result = await processMultipleUrls(
+            [
+                'https://a.example.com/rss.xml',
+                'https://b.example.com/feed.json',
+                'https://c.example.com/missing.json'
+            ],
+            'https://crssnt.com/v1/feed/json/'
+        );
+
+        expect(result.items.map(i => i.title)).toEqual(['JSON Post', 'RSS Post']);
+        expect(result.metadata.failedSources).toHaveLength(1);
+        expect(result.metadata.failedSources[0].url).toBe('https://c.example.com/missing.json');
+    });
+
+    it('finalizeSourceFeed should derive lastBuildDate from newest item when missing', () => {
+        const finalized = finalizeSourceFeed(
+            { title: 'Direct', sourceType: 'jsonfeed', lastBuildDate: null },
+            [
+                { title: 'A', dateObject: new Date('2025-04-01T00:00:00Z'), descriptionContent: 'one' },
+                { title: 'B', dateObject: new Date('2025-04-02T00:00:00Z'), descriptionContent: 'two' }
+            ]
+        );
+        expect(finalized.items[0].title).toBe('B');
+        expect(finalized.metadata.lastBuildDate.toISOString()).toBe('2025-04-02T00:00:00.000Z');
     });
 });

@@ -705,6 +705,23 @@ function generateFeedManualModeInternal(values) {
     return items;
 }
 
+/**
+ * Filters feed items to those strictly newer than `sinceTimestamp` when valid.
+ *
+ * @param {Array<object>} items Feed items.
+ * @param {Date|null} sinceTimestamp Cutoff timestamp.
+ * @returns {Array<object>} Filtered items.
+ */
+function filterItemsSince(items, sinceTimestamp) {
+    if (!(sinceTimestamp instanceof Date) || !isValid(sinceTimestamp)) {
+        return items;
+    }
+    const cutoffMs = sinceTimestamp.getTime();
+    return items.filter(item => {
+        return item.dateObject && isValid(item.dateObject) && item.dateObject.getTime() > cutoffMs;
+    });
+}
+
 function buildFeedData(sheetData, mode, sheetTitle, sheetID, requestUrl, itemLimit = 50, charLimit = 500, isPreview = false, sinceTimestamp = null, isLlmCompact = false) {
     let allItems = [];
     let anySheetWasItemLimited = false;
@@ -735,11 +752,7 @@ function buildFeedData(sheetData, mode, sheetTitle, sheetID, requestUrl, itemLim
     sortFeedItems(allItems); 
 
     // Filter by sinceTimestamp
-    if (sinceTimestamp instanceof Date && isValid(sinceTimestamp)) {
-        allItems = allItems.filter(item => {
-            return item.dateObject && isValid(item.dateObject) && item.dateObject.getTime() > sinceTimestamp.getTime();
-        });
-    }
+    allItems = filterItemsSince(allItems, sinceTimestamp);
 
     // Determine the latest date for the feed's lastBuildDate from the final combined & sorted list
     const latestItemDate = allItems.length > 0 && allItems[0].dateObject instanceof Date && isValid(allItems[0].dateObject)
@@ -836,7 +849,31 @@ async function readResponseTextWithLimit(response, maxBytes, targetUrl) {
     return text;
 }
 
-async function fetchUrlContent(url, options = {}) {
+/**
+ * Reads a header value case-insensitively from either a Fetch Headers instance or a plain object.
+ *
+ * @param {Headers|object|undefined} headers Response headers.
+ * @param {string} name Header name.
+ * @returns {string|undefined} Header value if present.
+ */
+function getHeaderValue(headers, name) {
+    if (!headers) return undefined;
+    if (typeof headers.get === 'function') {
+        const val = headers.get(name);
+        return val === null ? undefined : val;
+    }
+    const lower = name.toLowerCase();
+    return headers[name] !== undefined ? headers[name] : headers[lower];
+}
+
+/**
+ * Fetches a remote feed source with SSRF validation, redirect enforcement, timeout, and byte limit.
+ *
+ * @param {string} url Target feed URL.
+ * @param {object} [options] Fetch options.
+ * @returns {Promise<{body: string, contentType: string, finalUrl: string}>} Fetched source payload and metadata.
+ */
+async function fetchSource(url, options = {}) {
     const {
         timeoutMs = 8000,
         maxBytes = 5 * 1024 * 1024,
@@ -862,9 +899,7 @@ async function fetchUrlContent(url, options = {}) {
             if (redirectCount >= maxRedirects) {
                 throw new Error(`Too many redirects (max ${maxRedirects}) while fetching ${url}`);
             }
-            const location = response.headers && typeof response.headers.get === 'function'
-                ? response.headers.get('location')
-                : (response.headers && response.headers.location);
+            const location = getHeaderValue(response.headers, 'location');
             if (!location) {
                 throw new Error(`Redirect response (${status}) missing Location header for ${currentUrl}`);
             }
@@ -877,9 +912,7 @@ async function fetchUrlContent(url, options = {}) {
             throw new Error(`Failed to fetch ${currentUrl}: ${response.status} ${response.statusText}`);
         }
 
-        const contentLengthHeader = response.headers && typeof response.headers.get === 'function'
-            ? response.headers.get('content-length')
-            : (response.headers && response.headers['content-length']);
+        const contentLengthHeader = getHeaderValue(response.headers, 'content-length');
         if (contentLengthHeader !== undefined && contentLengthHeader !== null) {
             const contentLength = parseInt(String(contentLengthHeader), 10);
             if (!isNaN(contentLength) && contentLength > maxBytes) {
@@ -888,10 +921,17 @@ async function fetchUrlContent(url, options = {}) {
             }
         }
 
-        return await readResponseTextWithLimit(response, maxBytes, currentUrl);
+        const body = await readResponseTextWithLimit(response, maxBytes, currentUrl);
+        const contentType = String(getHeaderValue(response.headers, 'content-type') || '');
+        return { body, contentType, finalUrl: parsedUrl.href };
     }
 
     throw new Error(`Too many redirects (max ${maxRedirects}) while fetching ${url}`);
+}
+
+async function fetchUrlContent(url, options = {}) {
+    const { body } = await fetchSource(url, options);
+    return body;
 }
 
 function parseXmlFeedWithCheerio(xmlString) {
@@ -899,6 +939,51 @@ function parseXmlFeedWithCheerio(xmlString) {
         xmlMode: true, 
         decodeEntities: true 
     });
+}
+
+/**
+ * Sorts, limits, truncates, and finalizes normalized feed metadata and items for a single source.
+ *
+ * @param {object} metadata Normalized source metadata.
+ * @param {Array<object>} items Normalized source items.
+ * @param {object} [options] Normalization limits.
+ * @returns {{metadata: object, items: Array<object>}} Finalized feed object.
+ */
+function finalizeSourceFeed(metadata, items, { itemLimit = Infinity, charLimit = Infinity, isLlmCompact = false } = {}) {
+    sortFeedItems(items);
+
+    let itemCountLimited = false;
+    let itemCharLimited = false;
+    let limitedItems = items;
+
+    if (itemLimit !== Infinity && items.length > itemLimit) {
+        limitedItems = items.slice(0, itemLimit);
+        itemCountLimited = true;
+    }
+
+    if (charLimit !== Infinity || isLlmCompact) {
+        limitedItems = limitedItems.map(item => {
+            if (applyItemDescriptionLimit(item, charLimit, isLlmCompact)) {
+                itemCharLimited = true;
+            }
+            return item;
+        });
+    }
+
+    let lastBuildDate = metadata.lastBuildDate || null;
+    if (!lastBuildDate && limitedItems.length > 0 && limitedItems[0].dateObject) {
+        lastBuildDate = limitedItems[0].dateObject;
+    }
+
+    return {
+        metadata: {
+            ...metadata,
+            lastBuildDate,
+            itemCountLimited,
+            itemCharLimited
+        },
+        items: limitedItems
+    };
 }
 
 function normalizeParsedFeed($, sourceUrl, itemLimit = Infinity, charLimit = Infinity, isLlmCompact = false) {
@@ -972,47 +1057,174 @@ function normalizeParsedFeed($, sourceUrl, itemLimit = Infinity, charLimit = Inf
         feedDescription = `Could not determine feed type (RSS or Atom) for URL: ${sourceUrl}. Please ensure it's a valid XML feed.`;
     }
 
-    sortFeedItems(items); 
-
-    let itemCountLimited = false;
-    let itemCharLimited = false;
-    let limitedItems = items;
-
-    // Apply itemLimit to this individual feed's items
-    if (itemLimit !== Infinity && items.length > itemLimit) {
-        limitedItems = items.slice(0, itemLimit);
-        itemCountLimited = true;
-    }
-    // Apply charLimit to this individual feed's items (stripping HTML first when in llm_compact mode)
-    if (charLimit !== Infinity || isLlmCompact) {
-        limitedItems = limitedItems.map(item => {
-            if (applyItemDescriptionLimit(item, charLimit, isLlmCompact)) {
-                itemCharLimited = true;
-            }
-            return item;
-        });
-    }
-    
-    if (!feedLastBuildDate && limitedItems.length > 0 && limitedItems[0].dateObject) {
-        feedLastBuildDate = limitedItems[0].dateObject;
-    }
-
-    return {
-        metadata: {
+    return finalizeSourceFeed(
+        {
             title: feedTitle || 'Untitled Parsed Feed',
-            link: feedLink || sourceUrl, 
-            feedUrl: sourceUrl,        
+            link: feedLink || sourceUrl,
+            feedUrl: sourceUrl,
             description: feedDescription,
-            lastBuildDate: feedLastBuildDate, 
+            lastBuildDate: feedLastBuildDate,
             language: feedLanguage,
             generator: feedGenerator,
-            id: feedId, 
-            itemCountLimited: itemCountLimited, 
-            itemCharLimited: itemCharLimited,   
-            sourceType 
+            id: feedId,
+            sourceType
         },
-        items: limitedItems 
-    };
+        items,
+        { itemLimit, charLimit, isLlmCompact }
+    );
+}
+
+function stripBomAndTrimStart(text) {
+    return String(text || '').replace(/^\uFEFF/, '').trimStart();
+}
+
+const jsonFeedAdapter = {
+    name: 'jsonfeed',
+    canHandle(source) {
+        const trimmed = stripBomAndTrimStart(source.body);
+        if (trimmed.startsWith('<')) return false;
+        if (trimmed.startsWith('{') || trimmed.startsWith('[')) return true;
+        const ct = String(source.contentType || '').toLowerCase();
+        return ct.includes('application/feed+json') || ct.includes('application/json') || ct.includes('+json');
+    },
+    parse(source, options = {}) {
+        const {
+            sourceUrl = source.finalUrl || '',
+            itemLimit = Infinity,
+            charLimit = Infinity,
+            isLlmCompact = false
+        } = options;
+
+        let data;
+        try {
+            data = JSON.parse(stripBomAndTrimStart(source.body));
+        } catch (err) {
+            throw new Error(`Invalid JSON feed from ${sourceUrl}: ${err.message}`);
+        }
+
+        const isJsonFeed = data && typeof data === 'object' && !Array.isArray(data)
+            && typeof data.version === 'string'
+            && /^https?:\/\/jsonfeed\.org\/version\/1(\.\d+)?\/?$/i.test(data.version.trim())
+            && Array.isArray(data.items);
+
+        if (!isJsonFeed) {
+            return finalizeSourceFeed(
+                {
+                    title: 'Unknown or Invalid Feed Type',
+                    link: sourceUrl,
+                    feedUrl: sourceUrl,
+                    description: `Could not determine feed type (RSS, Atom, or JSON Feed) for URL: ${sourceUrl}.`,
+                    lastBuildDate: null,
+                    language: 'en',
+                    generator: 'crssnt (converted)',
+                    id: sourceUrl,
+                    sourceType: 'unknown'
+                },
+                [],
+                { itemLimit, charLimit, isLlmCompact }
+            );
+        }
+
+        const feedTitle = String(data.title || '').trim() || 'Untitled Parsed Feed';
+        const feedLink = data.home_page_url || data.feed_url || sourceUrl;
+        const feedDescription = String(data.description || '').trim();
+        const feedLanguage = String(data.language || '').trim() || 'en';
+        const feedId = data.feed_url || data.home_page_url || sourceUrl;
+
+        const items = data.items
+            .filter(entry => entry && typeof entry === 'object')
+            .map(entry => {
+                const title = String(entry.title || '').trim() || '(Untitled)';
+                const link = entry.url || entry.external_url || undefined;
+                const descriptionContent = String(entry.content_html || entry.content_text || entry.summary || '');
+                const dateStr = entry.date_published || entry.date_modified || '';
+                const dateObject = parseDateString(dateStr);
+                const id = entry.id !== undefined && entry.id !== null ? String(entry.id) : link;
+                return {
+                    title,
+                    link,
+                    dateObject,
+                    descriptionContent,
+                    id,
+                    sourceInfo: { title: feedTitle, url: sourceUrl, type: 'jsonfeed' }
+                };
+            });
+
+        return finalizeSourceFeed(
+            {
+                title: feedTitle,
+                link: feedLink,
+                feedUrl: sourceUrl,
+                description: feedDescription,
+                lastBuildDate: null,
+                language: feedLanguage,
+                generator: 'crssnt (converted)',
+                id: feedId,
+                sourceType: 'jsonfeed'
+            },
+            items,
+            { itemLimit, charLimit, isLlmCompact }
+        );
+    }
+};
+
+const xmlFeedAdapter = {
+    name: 'xml',
+    canHandle(source) {
+        const trimmed = stripBomAndTrimStart(source.body);
+        if (trimmed.startsWith('<')) return true;
+        if (trimmed.startsWith('{') || trimmed.startsWith('[')) return false;
+        const ct = String(source.contentType || '').toLowerCase();
+        return ct.includes('xml') || ct.includes('rss') || ct.includes('atom');
+    },
+    parse(source, options = {}) {
+        const {
+            sourceUrl = source.finalUrl || '',
+            itemLimit = Infinity,
+            charLimit = Infinity,
+            isLlmCompact = false
+        } = options;
+        const $ = parseXmlFeedWithCheerio(source.body);
+        return normalizeParsedFeed($, sourceUrl, itemLimit, charLimit, isLlmCompact);
+    }
+};
+
+const SOURCE_ADAPTERS = [jsonFeedAdapter, xmlFeedAdapter];
+
+/**
+ * Parses a fetched feed source using the matching SourceAdapter (JSON Feed 1.0/1.1 or XML RSS/Atom).
+ *
+ * @param {string|{body: string, contentType?: string, finalUrl?: string}} source Fetched source or raw body.
+ * @param {object} [options] Parsing options (`sourceUrl`, `itemLimit`, `charLimit`, `isLlmCompact`).
+ * @returns {{metadata: object, items: Array<object>}} Normalized feed data.
+ */
+function parseFeedSource(source, options = {}) {
+    const normalizedSource = typeof source === 'string'
+        ? { body: source, contentType: '', finalUrl: options.sourceUrl || '' }
+        : (source || { body: '', contentType: '', finalUrl: '' });
+
+    const sourceUrl = options.sourceUrl || normalizedSource.finalUrl || '';
+    const adapter = SOURCE_ADAPTERS.find(candidate => candidate.canHandle(normalizedSource, options));
+
+    if (!adapter) {
+        return finalizeSourceFeed(
+            {
+                title: 'Unknown or Invalid Feed Type',
+                link: sourceUrl,
+                feedUrl: sourceUrl,
+                description: `Could not determine feed type (RSS, Atom, or JSON Feed) for URL: ${sourceUrl}.`,
+                lastBuildDate: null,
+                language: 'en',
+                generator: 'crssnt (converted)',
+                id: sourceUrl,
+                sourceType: 'unknown'
+            },
+            [],
+            options
+        );
+    }
+
+    return adapter.parse(normalizedSource, { ...options, sourceUrl });
 }
 
 async function processMultipleUrls(sourceUrls, requestUrl, itemLimit = 50, charLimit = 500, groupByFeed = false, sinceTimestamp = null, isLlmCompact = false) {
@@ -1024,9 +1236,8 @@ async function processMultipleUrls(sourceUrls, requestUrl, itemLimit = 50, charL
 
     const settledResults = await Promise.allSettled(
         sourceUrls.map(async (sourceUrl) => {
-            const xmlString = await fetchUrlContent(sourceUrl);
-            const $ = parseXmlFeedWithCheerio(xmlString);
-            return normalizeParsedFeed($, sourceUrl, itemLimit, charLimit, isLlmCompact);
+            const source = await fetchSource(sourceUrl);
+            return parseFeedSource(source, { sourceUrl, itemLimit, charLimit, isLlmCompact });
         })
     );
 
@@ -1069,11 +1280,7 @@ async function processMultipleUrls(sourceUrls, requestUrl, itemLimit = 50, charL
     let finalLimitedItems = allItems; 
     
     // Filter by sinceTimestamp
-    if (sinceTimestamp instanceof Date && isValid(sinceTimestamp)) {
-        finalLimitedItems = finalLimitedItems.filter(item => {
-            return item.dateObject && isValid(item.dateObject) && item.dateObject.getTime() > sinceTimestamp.getTime();
-        });
-    }
+    finalLimitedItems = filterItemsSince(finalLimitedItems, sinceTimestamp);
     
     const firstValidMetadata = allFeedMetadata.length > 0 ? allFeedMetadata[0] : {};
     const combinedTitle = allFeedMetadata.length > 1 
@@ -1529,8 +1736,9 @@ function buildProblemDetails(status, {
 }
 
 module.exports = {
-    getSheetData, buildFeedData, fetchUrlContent, parseXmlFeedWithCheerio,
-    normalizeParsedFeed, processMultipleUrls, generateRssFeed, generateAtomFeed,
+    getSheetData, buildFeedData, fetchSource, fetchUrlContent, parseXmlFeedWithCheerio,
+    normalizeParsedFeed, parseFeedSource, finalizeSourceFeed, processMultipleUrls,
+    generateRssFeed, generateAtomFeed,
     generateJsonFeedObject, generateMarkdown, generateBlockedFeedPlaceholder, parseDateString,
     escapeMarkdown, escapeXmlMinimal, resolveCharLimit, buildProblemDetails,
     validateSafeHttpUrl, assertPublicHost, isPrivateOrDisallowedIp, setDnsLookup, wrapCdata,
