@@ -7,8 +7,9 @@ const {
     generateJsonFeedObject, 
     generateMarkdown,
     generateBlockedFeedPlaceholder,
-    parseXmlFeedWithCheerio, 
-    normalizeParsedFeed, 
+    parseXmlDocument,
+    normalizeParsedFeed,
+    getCleanTextFromHtml,
     parseDateString,
     processMultipleUrls,
     fetchSource,
@@ -376,8 +377,8 @@ const mockRssWithContentEncoded = `<?xml version="1.0" encoding="UTF-8"?>
 
 describe('normalizeParsedFeed with itemLimit', () => {
     it('should limit items from a single RSS feed', () => {
-        const $ = parseXmlFeedWithCheerio(mockRssXmlFeed1); // 3 items
-        const feedData = normalizeParsedFeed($, 'https://alpha.example.com/rss.xml', 1, 500); // itemLimit = 1
+        const doc = parseXmlDocument(mockRssXmlFeed1); // 3 items
+        const feedData = normalizeParsedFeed(doc, 'https://alpha.example.com/rss.xml', 1, 500); // itemLimit = 1
         expect(feedData.items).toHaveLength(1);
         expect(feedData.items[0].title).toBe('Alpha Item 3 (Newest)');
         expect(feedData.metadata.itemCountLimited).toBe(true);
@@ -686,8 +687,8 @@ describe('LLM Compact HTML Stripping', () => {
 
 describe('Content Prioritization and Cleaning', () => {
     it('should prioritize content:encoded over description for RSS feeds', () => {
-        const $ = parseXmlFeedWithCheerio(mockRssWithContentEncoded);
-        const feedData = normalizeParsedFeed($, 'https://content.example.com/rss', Infinity, Infinity);
+        const doc = parseXmlDocument(mockRssWithContentEncoded);
+        const feedData = normalizeParsedFeed(doc, 'https://content.example.com/rss', Infinity, Infinity);
         expect(feedData.items[0].descriptionContent).toBe('<p>This is the <b>full</b> content.</p>');
     });
 
@@ -1137,8 +1138,8 @@ describe('CDATA Escaping, UTC Dates, failedSources & llm_compact HTML Stripping 
         <rss version="2.0"><channel><title>Feed</title>
         <item><title>Item</title><description><![CDATA[${htmlBody}]]></description></item>
         </channel></rss>`;
-        const $ = parseXmlFeedWithCheerio(rssXml);
-        const feedCompact = normalizeParsedFeed($, 'https://alpha.example.com/rss.xml', 10, 11, true);
+        const doc = parseXmlDocument(rssXml);
+        const feedCompact = normalizeParsedFeed(doc, 'https://alpha.example.com/rss.xml', 10, 11, true);
         expect(feedCompact.items[0].descriptionContent).toBe('Hello World');
         expect(feedCompact.metadata.itemCharLimited).toBe(false);
     });
@@ -1149,8 +1150,8 @@ describe('CDATA Escaping, UTC Dates, failedSources & llm_compact HTML Stripping 
         <item><title>STL</title><description><![CDATA[<p>Use &lt;vector&gt; in C++</p>]]></description></item>
         </channel></rss>`;
 
-        const $ = parseXmlFeedWithCheerio(rssWithEscapedTags);
-        const feedData = normalizeParsedFeed($, 'https://alpha.example.com/rss.xml', 10, 500, true);
+        const doc = parseXmlDocument(rssWithEscapedTags);
+        const feedData = normalizeParsedFeed(doc, 'https://alpha.example.com/rss.xml', 10, 500, true);
         expect(feedData.items[0].descriptionContent).toBe('Use <vector> in C++');
         expect(feedData.items[0].isHtmlStripped).toBe(true);
 
@@ -1595,18 +1596,24 @@ describe('SourceAdapter Seam & JSON Feed 1.0/1.1 Adapter (Phase 0.3d)', () => {
             return { ok: false, status: 404, statusText: 'Not Found', headers: { get: () => null } };
         });
 
-        const result = await processMultipleUrls(
-            [
-                'https://a.example.com/rss.xml',
-                'https://b.example.com/feed.json',
-                'https://c.example.com/missing.json'
-            ],
-            'https://crssnt.com/v1/feed/json/'
-        );
+        const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+        try {
+            const result = await processMultipleUrls(
+                [
+                    'https://a.example.com/rss.xml',
+                    'https://b.example.com/feed.json',
+                    'https://c.example.com/missing.json'
+                ],
+                'https://crssnt.com/v1/feed/json/'
+            );
 
-        expect(result.items.map(i => i.title)).toEqual(['JSON Post', 'RSS Post']);
-        expect(result.metadata.failedSources).toHaveLength(1);
-        expect(result.metadata.failedSources[0].url).toBe('https://c.example.com/missing.json');
+            expect(result.items.map(i => i.title)).toEqual(['JSON Post', 'RSS Post']);
+            expect(result.metadata.failedSources).toHaveLength(1);
+            expect(result.metadata.failedSources[0].url).toBe('https://c.example.com/missing.json');
+            expect(warnSpy).toHaveBeenCalledTimes(1);
+        } finally {
+            warnSpy.mockRestore();
+        }
     });
 
     it('finalizeSourceFeed should derive lastBuildDate from newest item when missing', () => {
@@ -1619,5 +1626,123 @@ describe('SourceAdapter Seam & JSON Feed 1.0/1.1 Adapter (Phase 0.3d)', () => {
         );
         expect(finalized.items[0].title).toBe('B');
         expect(finalized.metadata.lastBuildDate.toISOString()).toBe('2025-04-02T00:00:00.000Z');
+    });
+});
+
+describe('Zero-Dep Pure-JS XML Parser & HTML Stripper (Phase 0.3e)', () => {
+    it('should parse RSS 1.0/RDF feeds with dc:date, dc:language, rdf:about, and content:encoded', () => {
+        const rdfXml = `<?xml version="1.0" encoding="UTF-8"?>
+        <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+                 xmlns="http://purl.org/rss/1.0/"
+                 xmlns:dc="http://purl.org/dc/elements/1.1/"
+                 xmlns:content="http://purl.org/rss/1.0/modules/content/">
+          <channel rdf:about="https://rdf.example.com/">
+            <title>RDF News</title>
+            <link>https://rdf.example.com/</link>
+            <description>Classic RSS 1.0</description>
+            <dc:language>de</dc:language>
+            <dc:date>2025-04-02T08:00:00Z</dc:date>
+          </channel>
+          <item rdf:about="https://rdf.example.com/item-1">
+            <title>RDF Item One</title>
+            <link>https://rdf.example.com/item-1</link>
+            <description>Fallback summary</description>
+            <content:encoded><![CDATA[<p>Rich RDF body</p>]]></content:encoded>
+            <dc:date>2025-04-02T07:30:00Z</dc:date>
+          </item>
+          <item rdf:about="https://rdf.example.com/item-2">
+            <title>RDF Item Two</title>
+            <description>Plain RDF summary</description>
+            <dc:date>2025-04-01T12:00:00Z</dc:date>
+          </item>
+        </rdf:RDF>`;
+
+        const parsed = parseFeedSource(
+            { body: rdfXml, contentType: 'application/rdf+xml' },
+            { sourceUrl: 'https://rdf.example.com/feed.rdf' }
+        );
+        expect(parsed.metadata.sourceType).toBe('rdf');
+        expect(parsed.metadata.title).toBe('RDF News');
+        expect(parsed.metadata.language).toBe('de');
+        expect(parsed.metadata.id).toBe('https://rdf.example.com/');
+        expect(parsed.items).toHaveLength(2);
+        expect(parsed.items[0].title).toBe('RDF Item One');
+        expect(parsed.items[0].descriptionContent).toBe('<p>Rich RDF body</p>');
+        expect(parsed.items[0].sourceInfo.type).toBe('rdf');
+        expect(parsed.items[1].link).toBe('https://rdf.example.com/item-2');
+        expect(parsed.items[1].descriptionContent).toBe('Plain RDF summary');
+    });
+
+    it('should decode XML entities in a single pass, preserve CDATA literally, and support Atom XHTML content', () => {
+        const atomXml = `\uFEFF<?xml version="1.0"?>
+        <!DOCTYPE feed [ <!ELEMENT feed ANY> ]>
+        <feed xmlns="http://www.w3.org/2005/Atom" xml:lang="en-GB">
+          <title>Entities &amp;amp; CDATA &#x2713;</title>
+          <id>urn:atom:test</id>
+          <link href="https://atom.example.com/self" rel="self"/>
+          <link href="https://atom.example.com/?a=1&amp;b=2" rel="alternate" title="a > b"/>
+          <generator uri="https://gen.example.com">Gen</generator>
+          <entry>
+            <title><![CDATA[Tom &amp; Jerry]]></title>
+            <id>e1</id>
+            <published>2025-04-02T09:00:00Z</published>
+            <content type="xhtml"><div><p>Hello <b>XHTML</b></p></div></content>
+          </entry>
+        </feed>`;
+
+        const parsed = parseFeedSource(atomXml, { sourceUrl: 'https://atom.example.com/atom.xml' });
+        expect(parsed.metadata.sourceType).toBe('atom');
+        expect(parsed.metadata.title).toBe('Entities &amp; CDATA \u2713');
+        expect(parsed.metadata.link).toBe('https://atom.example.com/?a=1&b=2');
+        expect(parsed.metadata.language).toBe('en-GB');
+        expect(parsed.metadata.generator).toBe('Gen (https://gen.example.com)');
+        expect(parsed.items[0].title).toBe('Tom &amp; Jerry');
+        expect(parsed.items[0].descriptionContent).toBe('<div><p>Hello <b>XHTML</b></p></div>');
+    });
+
+    it('should strip scripts, styles, comments, and HTML tags while decoding entities and preserving math', () => {
+        const dirty = '<!-- hidden comment --><style>body{color:red}</style><script>alert(1)</script><p>Price &lt; 5 &amp; x &lt;vector&gt; &mdash;&nbsp;ok&rsquo;s &frac12; &#169;</p><div>2 &lt; 3</div><script>unclosed';
+        expect(getCleanTextFromHtml(dirty)).toBe('Price < 5 & x <vector> \u2014 ok\u2019s \u00BD \u00A9 2 < 3');
+        expect(getCleanTextFromHtml('a < 5 and b > 2')).toBe('a < 5 and b > 2');
+        expect(getCleanTextFromHtml('')).toBe('');
+    });
+
+    it('should preserve literal angle brackets in JSON Feed content_text when isLlmCompact=true', () => {
+        const parsed = parseFeedSource(
+            JSON.stringify({
+                version: 'https://jsonfeed.org/version/1.1',
+                title: 'Plain Text JSON',
+                items: [
+                    {
+                        id: 'pt-1',
+                        title: 'CPP Tip',
+                        content_text: 'Use   <vector>\n\tin C++',
+                        date_published: '2025-04-02T10:00:00Z'
+                    }
+                ]
+            }),
+            { sourceUrl: 'https://plain.example.com/feed.json', isLlmCompact: true }
+        );
+        expect(parsed.items[0].isHtmlStripped).toBe(true);
+        expect(parsed.items[0].descriptionContent).toBe('Use <vector> in C++');
+    });
+
+    it('should tolerate deeply nested and malformed XML inputs without throwing or stack overflow', () => {
+        const deep = `${'<a>'.repeat(250)}leaf${'</a>'.repeat(250)}`;
+        const deepDoc = parseXmlDocument(deep);
+        expect(deepDoc.type).toBe('root');
+
+        const malformedCases = [
+            '',
+            'not xml at all',
+            '<!-- unclosed comment',
+            '<rss><channel><item><title>Unclosed',
+            '</stray></close><rss><channel><item><title>Recovered</title></item></channel>',
+            '<rss><channel><item><description><![CDATA[unclosed cdata',
+            '<rss><channel><item><title attr="unterminated>Oops</title></item></channel></rss>'
+        ];
+        for (const payload of malformedCases) {
+            expect(() => parseFeedSource(payload, { sourceUrl: 'https://fuzz.example.com/feed.xml' })).not.toThrow();
+        }
     });
 });

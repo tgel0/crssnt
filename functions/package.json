@@ -20,7 +20,6 @@
     "uuid": "^11.1.1"
   },
   "dependencies": {
-    "cheerio": "^1.2.0",
     "firebase-functions": "^7.2.5"
   },
   "devDependencies": {

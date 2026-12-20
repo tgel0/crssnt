@@ -1,7 +1,6 @@
 const crypto = require('crypto');
 const dns = require('dns');
 const net = require('net');
-const cheerio = require('cheerio'); 
 
 const DISALLOWED_HOSTNAMES = new Set([
     'localhost',
@@ -257,12 +256,103 @@ function escapeMarkdown(unsafe) {
         .replace(/>/g, '&gt;');
 }
 
+const NAMED_XML_ENTITIES = {
+    amp: '&',
+    lt: '<',
+    gt: '>',
+    quot: '"',
+    apos: "'"
+};
+
+const NAMED_HTML_ENTITIES = {
+    ...NAMED_XML_ENTITIES,
+    nbsp: ' ',
+    mdash: '\u2014',
+    ndash: '\u2013',
+    hellip: '\u2026',
+    lsquo: '\u2018',
+    rsquo: '\u2019',
+    ldquo: '\u201C',
+    rdquo: '\u201D',
+    copy: '\u00A9',
+    reg: '\u00AE',
+    trade: '\u2122',
+    bull: '\u2022',
+    middot: '\u00B7',
+    laquo: '\u00AB',
+    raquo: '\u00BB',
+    times: '\u00D7',
+    divide: '\u00F7',
+    euro: '\u20AC',
+    pound: '\u00A3',
+    yen: '\u00A5',
+    cent: '\u00A2',
+    deg: '\u00B0',
+    plusmn: '\u00B1',
+    frac12: '\u00BD',
+    frac14: '\u00BC',
+    frac34: '\u00BE'
+};
+
+/**
+ * Decodes XML/HTML numeric and named character entities in a single pass so
+ * sequences like `&amp;lt;` decode to `&lt;` instead of double-decoding.
+ *
+ * @param {string} input Raw string.
+ * @param {Record<string, string>} entityMap Named entity lookup table.
+ * @returns {string} Decoded string.
+ */
+function decodeEntities(input, entityMap) {
+    if (!input || typeof input !== 'string' || !input.includes('&')) return String(input || '');
+    return input.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z][a-zA-Z0-9]+);/g, (match, entity) => {
+        if (entity.startsWith('#x') || entity.startsWith('#X')) {
+            const cp = parseInt(entity.slice(2), 16);
+            return cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : match;
+        }
+        if (entity.startsWith('#')) {
+            const cp = parseInt(entity.slice(1), 10);
+            return cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : match;
+        }
+        const key = entity.toLowerCase();
+        return Object.prototype.hasOwnProperty.call(entityMap, key) ? entityMap[key] : match;
+    });
+}
+
+// Preserves Cheerio .text() parity on <br/> while spacing adjacent block elements.
+const BLOCK_OR_BREAK_TAGS = new Set([
+    'address', 'article', 'aside', 'blockquote', 'dd', 'div', 'dl', 'dt',
+    'fieldset', 'figcaption', 'figure', 'footer', 'form', 'h1', 'h2', 'h3', 'h4',
+    'h5', 'h6', 'header', 'hgroup', 'hr', 'li', 'main', 'nav', 'ol', 'p', 'pre',
+    'section', 'table', 'tbody', 'td', 'tfoot', 'th', 'thead', 'tr', 'ul'
+]);
+
+/**
+ * Zero-dependency HTML-to-plain-text stripper using linear scans.
+ * Removes comments, script/style bodies, and markup tags while decoding HTML entities
+ * and normalizing whitespace.
+ *
+ * @param {unknown} htmlContent Raw HTML or text content.
+ * @returns {string} Clean normalized plain text.
+ */
 function getCleanTextFromHtml(htmlContent) {
     if (!htmlContent) return '';
-    // Use cheerio to get text, then normalize whitespace by replacing
-    // multiple whitespace characters (including newlines) with a single space.
-    const textContent = cheerio.load(String(htmlContent)).text();
-    return textContent.replace(/\s+/g, ' ').trim();
+    let text = String(htmlContent);
+
+    // Strip HTML comments and script/style element contents before tag stripping.
+    text = text.replace(/<!--[\s\S]*?-->/g, ' ');
+    text = text.replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, ' ');
+    text = text.replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, ' ');
+
+    // Strip unclosed trailing script/style tags so raw code isn't leaked.
+    text = text.replace(/<script\b[^>]*>[\s\S]*$/gi, ' ');
+    text = text.replace(/<style\b[^>]*>[\s\S]*$/gi, ' ');
+
+    // Replace valid opening/closing/self-closing tags linearly; insert spaces for block/break tags.
+    text = text.replace(/<\/?([a-zA-Z][a-zA-Z0-9:-]*)(?:\s[^<>]*)?\/?>/g, (match, tagName) => {
+        return BLOCK_OR_BREAK_TAGS.has(tagName.toLowerCase()) ? ' ' : '';
+    });
+
+    return decodeEntities(text, NAMED_HTML_ENTITIES).replace(/\s+/g, ' ').trim();
 }
   
 // --- Date Handling ---
@@ -789,7 +879,7 @@ function buildFeedData(sheetData, mode, sheetTitle, sheetID, requestUrl, itemLim
  */
 function applyItemDescriptionLimit(item, charLimit, isLlmCompact) {
     let desc = String(item.descriptionContent || '');
-    if (isLlmCompact) {
+    if (isLlmCompact && !item.isHtmlStripped) {
         desc = getCleanTextFromHtml(desc);
         item.isHtmlStripped = true;
     }
@@ -934,11 +1024,276 @@ async function fetchUrlContent(url, options = {}) {
     return body;
 }
 
-function parseXmlFeedWithCheerio(xmlString) {
-    return cheerio.load(xmlString, {
-        xmlMode: true, 
-        decodeEntities: true 
-    });
+const MAX_XML_DEPTH = 128;
+
+function isXmlNameStart(ch) {
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch === '_';
+}
+
+function isXmlWhitespace(ch) {
+    return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r';
+}
+
+function parseXmlAttributes(attrSource) {
+    const attrs = {};
+    const len = attrSource.length;
+    let i = 0;
+
+    while (i < len) {
+        while (i < len && isXmlWhitespace(attrSource[i])) i++;
+        if (i >= len || attrSource[i] === '/') break;
+
+        const nameStart = i;
+        while (i < len && !isXmlWhitespace(attrSource[i]) && attrSource[i] !== '=' && attrSource[i] !== '/') i++;
+        const rawName = attrSource.slice(nameStart, i);
+        if (!rawName) {
+            i++;
+            continue;
+        }
+        const name = rawName.toLowerCase();
+
+        while (i < len && isXmlWhitespace(attrSource[i])) i++;
+        let value = '';
+        if (i < len && attrSource[i] === '=') {
+            i++;
+            while (i < len && isXmlWhitespace(attrSource[i])) i++;
+            if (i < len && (attrSource[i] === '"' || attrSource[i] === "'")) {
+                const quote = attrSource[i++];
+                const valStart = i;
+                const valEnd = attrSource.indexOf(quote, i);
+                if (valEnd === -1) {
+                    value = attrSource.slice(valStart);
+                    i = len;
+                } else {
+                    value = attrSource.slice(valStart, valEnd);
+                    i = valEnd + 1;
+                }
+            } else {
+                const valStart = i;
+                while (i < len && !isXmlWhitespace(attrSource[i]) && attrSource[i] !== '>') i++;
+                value = attrSource.slice(valStart, i);
+            }
+            value = decodeEntities(value, NAMED_XML_ENTITIES);
+        }
+        attrs[name] = value;
+    }
+
+    return attrs;
+}
+
+/**
+ * Parses an XML string into a lightweight, zero-dependency DOM tree using a linear
+ * state-machine scanner with nesting depth bounds.
+ *
+ * @param {string} xmlString Raw XML document string.
+ * @returns {{type: 'root', name: '#root', rawTag: '#root', attrs: object, children: Array<object>}} Parsed root node.
+ */
+function parseXmlDocument(xmlString) {
+    const src = String(xmlString || '').replace(/^\uFEFF/, '');
+    const len = src.length;
+    const root = { type: 'root', name: '#root', rawTag: '#root', attrs: {}, children: [] };
+    const stack = [root];
+    let i = 0;
+
+    const appendText = (value, isCdata = false) => {
+        if (!value) return;
+        stack[stack.length - 1].children.push({ type: 'text', value, isCdata });
+    };
+
+    while (i < len) {
+        const lt = src.indexOf('<', i);
+        if (lt === -1) {
+            appendText(decodeEntities(src.slice(i), NAMED_XML_ENTITIES), false);
+            break;
+        }
+        if (lt > i) {
+            appendText(decodeEntities(src.slice(i, lt), NAMED_XML_ENTITIES), false);
+            i = lt;
+        }
+
+        // XML comment <!-- ... -->
+        if (src.startsWith('<!--', i)) {
+            const end = src.indexOf('-->', i + 4);
+            i = end === -1 ? len : end + 3;
+            continue;
+        }
+
+        // CDATA section <![CDATA[ ... ]]>
+        if (src.startsWith('<![CDATA[', i)) {
+            const end = src.indexOf(']]>', i + 9);
+            if (end === -1) {
+                appendText(src.slice(i + 9), true);
+                i = len;
+            } else {
+                appendText(src.slice(i + 9, end), true);
+                i = end + 3;
+            }
+            continue;
+        }
+
+        // Processing instruction <? ... ?>
+        if (src.startsWith('<?', i)) {
+            const end = src.indexOf('?>', i + 2);
+            i = end === -1 ? len : end + 2;
+            continue;
+        }
+
+        // Declaration <!DOCTYPE ...> or similar (respecting optional [...] subset)
+        if (src.startsWith('<!', i)) {
+            let j = i + 2;
+            let bracketDepth = 0;
+            while (j < len) {
+                const ch = src[j++];
+                if (ch === '[') bracketDepth++;
+                else if (ch === ']' && bracketDepth > 0) bracketDepth--;
+                else if (ch === '>' && bracketDepth === 0) break;
+            }
+            i = j;
+            continue;
+        }
+
+        // Closing tag </name>
+        if (src[i + 1] === '/') {
+            const end = src.indexOf('>', i + 2);
+            if (end === -1) break;
+            const closeName = src.slice(i + 2, end).trim().toLowerCase();
+            i = end + 1;
+            for (let s = stack.length - 1; s >= 1; s--) {
+                if (stack[s].name === closeName) {
+                    stack.length = s;
+                    break;
+                }
+            }
+            continue;
+        }
+
+        // Literal '<' not starting a valid tag name
+        if (i + 1 >= len || !isXmlNameStart(src[i + 1])) {
+            appendText('<', false);
+            i++;
+            continue;
+        }
+
+        // Opening or self-closing tag <tag attr="val" ...> (respect quoted '>' inside attributes)
+        let j = i + 1;
+        let activeQuote = null;
+        while (j < len) {
+            const ch = src[j];
+            if (activeQuote) {
+                if (ch === activeQuote) activeQuote = null;
+            } else if (ch === '"' || ch === "'") {
+                activeQuote = ch;
+            } else if (ch === '>') {
+                break;
+            }
+            j++;
+        }
+        if (j >= len) {
+            appendText(decodeEntities(src.slice(i), NAMED_XML_ENTITIES), false);
+            break;
+        }
+
+        const rawInside = src.slice(i + 1, j);
+        i = j + 1;
+
+        const trimmedRight = rawInside.trimEnd();
+        const isSelfClosing = trimmedRight.endsWith('/');
+        const tagBody = isSelfClosing ? trimmedRight.slice(0, -1) : trimmedRight;
+
+        let nameEnd = 0;
+        while (nameEnd < tagBody.length && !isXmlWhitespace(tagBody[nameEnd])) nameEnd++;
+        const rawTag = tagBody.slice(0, nameEnd);
+        if (!rawTag) continue;
+
+        const attrs = nameEnd < tagBody.length ? parseXmlAttributes(tagBody.slice(nameEnd)) : {};
+        const element = {
+            type: 'element',
+            name: rawTag.toLowerCase(),
+            rawTag,
+            attrs,
+            children: []
+        };
+
+        stack[stack.length - 1].children.push(element);
+        if (!isSelfClosing && stack.length < MAX_XML_DEPTH) {
+            stack.push(element);
+        }
+    }
+
+    return root;
+}
+
+function findChild(node, tagName) {
+    if (!node || !Array.isArray(node.children)) return null;
+    const target = tagName.toLowerCase();
+    return node.children.find(c => c.type === 'element' && c.name === target) || null;
+}
+
+function findChildren(node, tagName) {
+    if (!node || !Array.isArray(node.children)) return [];
+    const target = tagName.toLowerCase();
+    return node.children.filter(c => c.type === 'element' && c.name === target);
+}
+
+function findFirstDescendant(node, tagName) {
+    if (!node || !Array.isArray(node.children)) return null;
+    const target = tagName.toLowerCase();
+    const queue = [...node.children];
+    while (queue.length > 0) {
+        const current = queue.shift();
+        if (current.type !== 'element') continue;
+        if (current.name === target) return current;
+        if (current.children && current.children.length > 0) {
+            queue.push(...current.children);
+        }
+    }
+    return null;
+}
+
+function getAttr(node, attrName) {
+    if (!node || !node.attrs) return undefined;
+    const key = attrName.toLowerCase();
+    return Object.prototype.hasOwnProperty.call(node.attrs, key) ? node.attrs[key] : undefined;
+}
+
+function getNodeText(node) {
+    if (!node) return '';
+    if (node.type === 'text') return node.value;
+    if (!Array.isArray(node.children)) return '';
+    let out = '';
+    for (const child of node.children) {
+        if (child.type === 'text') out += child.value;
+        else if (child.type === 'element') out += getNodeText(child);
+    }
+    return out;
+}
+
+function serializeXmlNode(node) {
+    if (!node) return '';
+    if (node.type === 'text') {
+        return node.isCdata ? node.value : escapeXmlMinimal(node.value);
+    }
+    if (node.type !== 'element') return '';
+    const attrsStr = Object.entries(node.attrs || {})
+        .map(([k, v]) => ` ${k}="${escapeXmlMinimal(v)}"`)
+        .join('');
+    if (!node.children || node.children.length === 0) {
+        return `<${node.rawTag}${attrsStr}/>`;
+    }
+    return `<${node.rawTag}${attrsStr}>${node.children.map(serializeXmlNode).join('')}</${node.rawTag}>`;
+}
+
+function getNodeRawContent(node) {
+    if (!node || !Array.isArray(node.children) || node.children.length === 0) return '';
+    const hasElementChildren = node.children.some(c => c.type === 'element');
+    if (!hasElementChildren) {
+        return node.children.map(c => c.value || '').join('');
+    }
+    return node.children.map(serializeXmlNode).join('');
+}
+
+function getChildText(node, tagName) {
+    return getNodeText(findChild(node, tagName)).trim();
 }
 
 /**
@@ -986,75 +1341,109 @@ function finalizeSourceFeed(metadata, items, { itemLimit = Infinity, charLimit =
     };
 }
 
-function normalizeParsedFeed($, sourceUrl, itemLimit = Infinity, charLimit = Infinity, isLlmCompact = false) {
+function normalizeParsedFeed(doc, sourceUrl, itemLimit = Infinity, charLimit = Infinity, isLlmCompact = false) {
+    const parsedDoc = typeof doc === 'string' ? parseXmlDocument(doc) : doc;
     const items = [];
     let feedTitle = '', feedLink = '', feedDescription = '', feedLastBuildDate = null,
         feedLanguage = 'en', feedGenerator = 'crssnt (converted)', feedId = sourceUrl;
-    
-    const _stripCdataWrapper = (str) => {
-        const s = String(str || ''); 
-        if (s.startsWith('<![CDATA[') && s.endsWith(']]>')) {
-            return s.substring(9, s.length - 3);
-        }
-        return s;
-    };
 
-    const isRss = $('rss').length > 0;
-    const isAtom = !isRss && $('feed').length > 0;
+    const rssNode = findFirstDescendant(parsedDoc, 'rss');
+    const feedNode = !rssNode ? findFirstDescendant(parsedDoc, 'feed') : null;
+    const rdfNode = !rssNode && !feedNode ? findFirstDescendant(parsedDoc, 'rdf:rdf') : null;
     let sourceType = 'unknown';
 
-    if (isRss) {
+    if (rssNode) {
         sourceType = 'rss';
-        const channel = $('rss > channel').first();
-        feedTitle = channel.find('> title').first().text().trim();
-        feedLink = channel.find('> link').first().text().trim();
-        feedDescription = _stripCdataWrapper(channel.find('> description').first().text().trim());
-        feedLanguage = channel.find('> language').first().text().trim() || 'en';
-        feedGenerator = channel.find('> generator').first().text().trim() || feedGenerator;
-        const lastBuildDateStr = channel.find('> lastBuildDate').first().text().trim();
-        if (lastBuildDateStr) feedLastBuildDate = parseDateString(lastBuildDateStr);
-        const atomLinkSelf = channel.find('atom\\:link[rel="self"]').attr('href'); 
-        feedId = atomLinkSelf || feedLink || sourceUrl; 
+        const channel = findChild(rssNode, 'channel');
+        if (channel) {
+            feedTitle = getChildText(channel, 'title');
+            feedLink = getChildText(channel, 'link');
+            feedDescription = getChildText(channel, 'description');
+            feedLanguage = getChildText(channel, 'language') || 'en';
+            feedGenerator = getChildText(channel, 'generator') || feedGenerator;
+            const lastBuildDateStr = getChildText(channel, 'lastBuildDate');
+            if (lastBuildDateStr) feedLastBuildDate = parseDateString(lastBuildDateStr);
+            const atomLinkSelf = findChildren(channel, 'atom:link')
+                .find(el => (getAttr(el, 'rel') || '').toLowerCase() === 'self');
+            feedId = (atomLinkSelf && getAttr(atomLinkSelf, 'href')) || feedLink || sourceUrl;
 
-        channel.find('item').each((i, el) => {
-            const $item = $(el);
-            const title = $item.find('> title').text().trim() || '(Untitled)';
-            const link = $item.find('> link').text().trim() || $item.find('guid[isPermaLink="true"]').text().trim() || undefined;
-            const rawDescription = $item.find('content\\:encoded').html() || $item.find('> description').html() || ''; 
-            const descriptionContent = _stripCdataWrapper(rawDescription);
-            const pubDateStr = $item.find('> pubDate').text().trim();
-            const dateObject = parseDateString(pubDateStr);
-            const guid = $item.find('> guid').text().trim() || link; 
-            items.push({ title, link, dateObject, descriptionContent, id: guid, sourceInfo: { title: feedTitle, url: sourceUrl, type: 'rss' } });
-        });
-    } else if (isAtom) {
+            for (const itemEl of findChildren(channel, 'item')) {
+                const title = getChildText(itemEl, 'title') || '(Untitled)';
+                const guidEl = findChild(itemEl, 'guid');
+                const guidText = getNodeText(guidEl).trim();
+                const isGuidPermaLink = guidEl && (getAttr(guidEl, 'isPermaLink') || '').toLowerCase() === 'true';
+                const link = getChildText(itemEl, 'link') || (isGuidPermaLink ? guidText : '') || undefined;
+                const descriptionContent = getNodeRawContent(findChild(itemEl, 'content:encoded'))
+                    || getNodeRawContent(findChild(itemEl, 'description'))
+                    || '';
+                const dateObject = parseDateString(getChildText(itemEl, 'pubDate'));
+                const guid = guidText || link;
+                items.push({ title, link, dateObject, descriptionContent, id: guid, sourceInfo: { title: feedTitle, url: sourceUrl, type: 'rss' } });
+            }
+        }
+    } else if (feedNode) {
         sourceType = 'atom';
-        const feed = $('feed').first();
-        feedTitle = feed.find('> title').first().text().trim();
-        feedLink = feed.find('> link[rel="alternate"]').first().attr('href') || feed.find('> link').first().attr('href');
-        feedDescription = _stripCdataWrapper(feed.find('> subtitle').first().text().trim());
-        feedId = feed.find('> id').first().text().trim() || sourceUrl;
-        const updatedStr = feed.find('> updated').first().text().trim();
+        feedTitle = getChildText(feedNode, 'title');
+        const feedLinks = findChildren(feedNode, 'link');
+        const alternateFeedLink = feedLinks.find(el => (getAttr(el, 'rel') || '').toLowerCase() === 'alternate');
+        feedLink = (alternateFeedLink && getAttr(alternateFeedLink, 'href'))
+            || (feedLinks[0] && getAttr(feedLinks[0], 'href'));
+        feedDescription = getChildText(feedNode, 'subtitle');
+        feedId = getChildText(feedNode, 'id') || sourceUrl;
+        const updatedStr = getChildText(feedNode, 'updated');
         if (updatedStr) feedLastBuildDate = parseDateString(updatedStr);
-        feedLanguage = feed.attr('xml:lang') || feed.find('> language').text().trim() || 'en'; 
-        const generatorNode = feed.find('generator').first();
-        feedGenerator = generatorNode.text().trim() || feedGenerator;
-        if (generatorNode.attr('uri')) feedGenerator += ` (${generatorNode.attr('uri')})`;
+        feedLanguage = getAttr(feedNode, 'xml:lang') || getChildText(feedNode, 'language') || 'en';
+        const generatorNode = findChild(feedNode, 'generator');
+        if (generatorNode) {
+            feedGenerator = getNodeText(generatorNode).trim() || feedGenerator;
+            const generatorUri = getAttr(generatorNode, 'uri');
+            if (generatorUri) feedGenerator += ` (${generatorUri})`;
+        }
 
-        feed.find('entry').each((i, el) => {
-            const $entry = $(el);
-            const title = $entry.find('> title').text().trim() || '(Untitled)';
-            const link = $entry.find('> link[rel="alternate"]').attr('href') || $entry.find('> link').first().attr('href');
-            const rawDescription = $entry.find('> content').html() || $entry.find('> summary').html() || ''; 
-            const descriptionContent = _stripCdataWrapper(rawDescription);
-            const updatedStrEntry = $entry.find('> updated').text().trim() || $entry.find('> published').text().trim(); 
+        for (const entryEl of findChildren(feedNode, 'entry')) {
+            const title = getChildText(entryEl, 'title') || '(Untitled)';
+            const entryLinks = findChildren(entryEl, 'link');
+            const alternateEntryLink = entryLinks.find(el => (getAttr(el, 'rel') || '').toLowerCase() === 'alternate');
+            const link = (alternateEntryLink && getAttr(alternateEntryLink, 'href'))
+                || (entryLinks[0] && getAttr(entryLinks[0], 'href'));
+            const descriptionContent = getNodeRawContent(findChild(entryEl, 'content'))
+                || getNodeRawContent(findChild(entryEl, 'summary'))
+                || '';
+            const updatedStrEntry = getChildText(entryEl, 'updated') || getChildText(entryEl, 'published');
             const dateObject = parseDateString(updatedStrEntry);
-            const id = $entry.find('> id').text().trim() || link;
+            const id = getChildText(entryEl, 'id') || link;
             items.push({ title, link, dateObject, descriptionContent, id, sourceInfo: { title: feedTitle, url: sourceUrl, type: 'atom' } });
-        });
+        }
+    } else if (rdfNode) {
+        sourceType = 'rdf';
+        const channel = findChild(rdfNode, 'channel');
+        if (channel) {
+            feedTitle = getChildText(channel, 'title');
+            feedLink = getChildText(channel, 'link');
+            feedDescription = getChildText(channel, 'description');
+            feedLanguage = getChildText(channel, 'dc:language') || getChildText(channel, 'language') || 'en';
+            const dateStr = getChildText(channel, 'dc:date') || getChildText(channel, 'lastBuildDate');
+            if (dateStr) feedLastBuildDate = parseDateString(dateStr);
+            feedId = getAttr(channel, 'rdf:about') || feedLink || sourceUrl;
+        }
+
+        const directItems = findChildren(rdfNode, 'item');
+        const itemNodes = directItems.length > 0 ? directItems : (channel ? findChildren(channel, 'item') : []);
+        for (const itemEl of itemNodes) {
+            const title = getChildText(itemEl, 'title') || '(Untitled)';
+            const about = getAttr(itemEl, 'rdf:about');
+            const link = getChildText(itemEl, 'link') || about || undefined;
+            const descriptionContent = getNodeRawContent(findChild(itemEl, 'content:encoded'))
+                || getNodeRawContent(findChild(itemEl, 'description'))
+                || '';
+            const dateStr = getChildText(itemEl, 'dc:date') || getChildText(itemEl, 'pubDate');
+            const dateObject = parseDateString(dateStr);
+            const id = about || getChildText(itemEl, 'guid') || link;
+            items.push({ title, link, dateObject, descriptionContent, id, sourceInfo: { title: feedTitle, url: sourceUrl, type: 'rdf' } });
+        }
     } else {
         feedTitle = "Unknown or Invalid Feed Type";
-        feedDescription = `Could not determine feed type (RSS or Atom) for URL: ${sourceUrl}. Please ensure it's a valid XML feed.`;
+        feedDescription = `Could not determine feed type (RSS, Atom, or RDF) for URL: ${sourceUrl}. Please ensure it's a valid XML feed.`;
     }
 
     return finalizeSourceFeed(
@@ -1136,7 +1525,12 @@ const jsonFeedAdapter = {
             .map(entry => {
                 const title = String(entry.title || '').trim() || '(Untitled)';
                 const link = entry.url || entry.external_url || undefined;
-                const descriptionContent = String(entry.content_html || entry.content_text || entry.summary || '');
+                const hasContentHtml = Boolean(entry.content_html);
+                const rawDescription = String(entry.content_html || entry.content_text || entry.summary || '');
+                const isPlainTextSource = !hasContentHtml && Boolean(entry.content_text || entry.summary);
+                const descriptionContent = (isPlainTextSource && isLlmCompact)
+                    ? rawDescription.replace(/\s+/g, ' ').trim()
+                    : rawDescription;
                 const dateStr = entry.date_published || entry.date_modified || '';
                 const dateObject = parseDateString(dateStr);
                 const id = entry.id !== undefined && entry.id !== null ? String(entry.id) : link;
@@ -1145,6 +1539,7 @@ const jsonFeedAdapter = {
                     link,
                     dateObject,
                     descriptionContent,
+                    ...(isPlainTextSource && isLlmCompact ? { isHtmlStripped: true } : {}),
                     id,
                     sourceInfo: { title: feedTitle, url: sourceUrl, type: 'jsonfeed' }
                 };
@@ -1184,8 +1579,8 @@ const xmlFeedAdapter = {
             charLimit = Infinity,
             isLlmCompact = false
         } = options;
-        const $ = parseXmlFeedWithCheerio(source.body);
-        return normalizeParsedFeed($, sourceUrl, itemLimit, charLimit, isLlmCompact);
+        const doc = parseXmlDocument(source.body);
+        return normalizeParsedFeed(doc, sourceUrl, itemLimit, charLimit, isLlmCompact);
     }
 };
 
@@ -1736,9 +2131,9 @@ function buildProblemDetails(status, {
 }
 
 module.exports = {
-    getSheetData, buildFeedData, fetchSource, fetchUrlContent, parseXmlFeedWithCheerio,
+    getSheetData, buildFeedData, fetchSource, fetchUrlContent, parseXmlDocument,
     normalizeParsedFeed, parseFeedSource, finalizeSourceFeed, processMultipleUrls,
-    generateRssFeed, generateAtomFeed,
+    generateRssFeed, generateAtomFeed, getCleanTextFromHtml,
     generateJsonFeedObject, generateMarkdown, generateBlockedFeedPlaceholder, parseDateString,
     escapeMarkdown, escapeXmlMinimal, resolveCharLimit, buildProblemDetails,
     validateSafeHttpUrl, assertPublicHost, isPrivateOrDisallowedIp, setDnsLookup, wrapCdata,
